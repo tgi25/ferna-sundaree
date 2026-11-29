@@ -83,6 +83,18 @@ class ExtensionManager {
       this.ses.registerPreloadScript({ id: `ferna-crx-extra-${type}`, type, filePath: path.join(__dirname, '..', 'preload', 'crx-extra.js') });
     }
     // Side panel, tab capture, downloads, zoom events and keyboard shortcuts (crxmore.js).
+    // An extension's worker or page can still register an event listener just as the
+    // extension is unloaded (an update, uninstall or disable). The library then throws
+    // "extension not registered in session" in the main process, which Electron shows as an
+    // error box that blocks the browser. A listener for an extension that is gone is ignored.
+    {
+      const router = this.lib && this.lib.ctx && this.lib.ctx.router;
+      if (router && typeof router.addListener === 'function') {
+        const add = router.addListener.bind(router);
+        const exts = this.ses.extensions || this.ses;
+        router.addListener = (listener, extensionId, eventName) => (exts.getExtension(extensionId) ? add(listener, extensionId, eventName) : undefined);
+      }
+    }
     require('./crxmore').install(this);
     // Repaint toolbar buttons whenever an extension changes its icon, badge or title.
     const ba = this.lib.api.browserAction;
@@ -203,7 +215,15 @@ class ExtensionManager {
     const ext = await this.api.loadExtension(dir, { allowFileAccess: false });
     delete this.errors[ext.id];
     if (ext.manifest.manifest_version === 3 && ext.manifest.background && ext.manifest.background.service_worker) {
-      await this.ses.serviceWorkers.startWorkerForScope(`chrome-extension://${ext.id}`).catch(() => {});
+      // Start the background worker now — but never wait on it for long: on Electron 45.5 the
+      // promise can stay pending forever when an extension is reloaded (an approved update),
+      // and an install must not hang on it. The worker also starts by itself on its first event.
+      let timer;
+      await Promise.race([
+        this.ses.serviceWorkers.startWorkerForScope(`chrome-extension://${ext.id}`).catch(() => {}),
+        new Promise(res => { timer = setTimeout(res, 4000); }),
+      ]);
+      clearTimeout(timer);
     }
     return ext;
   }

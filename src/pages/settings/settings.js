@@ -348,7 +348,7 @@ async function loadAbout() {
       <dt>Ferna Sundaree</dt><dd>${esc(a.version)}</dd>
       <dt>Engine</dt><dd>Electron ${esc(a.electron)} · Chromium ${esc(a.chrome)} · Node ${esc(a.node)}</dd>
       <dt>Ferna Tabs</dt><dd>${esc(a.features.tabs)}</dd>
-      <dt>Ferna PDF Reader</dt><dd>${esc(a.features.pdf)}</dd>
+      <dt>PDF reader</dt><dd>${esc(a.features.pdf)}</dd>
       <dt>System</dt><dd>${esc(a.platform)}</dd>
       <dt>Profile</dt><dd>${esc(a.profile)} · ${esc(a.dataDir)}</dd>
       <dt>Protected video (Widevine)</dt><dd>${esc(a.widevine)}${a.widevine === 'not in this edition' ? ' — Netflix, Disney+, Prime Video and Spotify need the Streaming edition' : ''}</dd>

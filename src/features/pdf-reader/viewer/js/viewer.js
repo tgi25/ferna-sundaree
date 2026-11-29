@@ -1,7 +1,7 @@
 // Core page viewer: layout (per-page fit width / fit page / fixed zoom), rotation, lazy rendering.
 import { TextLayer } from '../../lib/pdfjs/pdf.min.mjs';
 import { el, svgEl, Emitter, clamp, CSS_UNITS, debounce } from './util.js';
-import { prepareTextContent, alignWordsToInk } from './textsel.js';
+import { prepareTextContent, alignWordsToInk, splitByGlyphs } from './textsel.js';
 
 const PAGE_GAP = 12;          // vertical gap between pages (px)
 const SIDE_MARGIN = 12;       // left/right margin around a page (px)
@@ -223,6 +223,10 @@ export class PageView {
     // exact word positions from the rendered page (only while the canvas is fresh)
     if (ink?.canvas?.width && this.viewer.settings?.smoothSelect !== false) {
       try { tc = alignWordsToInk(tc, ink); } catch (e) { console.warn('ink alignment', e); }
+    }
+    // exact word positions from the glyphs in the content stream (Ferna PDF Studio)
+    if (this.viewer.glyphSource && tc.items.some((it) => it._run)) {
+      try { tc = splitByGlyphs(tc, await this.viewer.glyphSource(this.index)); } catch (e) { console.warn('glyph alignment', e); }
     }
     const tl = new TextLayer({
       textContentSource: { items: tc.items, styles: tc.styles, lang: tc.lang },

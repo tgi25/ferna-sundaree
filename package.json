@@ -1,7 +1,7 @@
 {
   "name": "ferna-sundaree",
-  "version": "0.9.4",
-  "description": "Ferna Sundaree: a security-hardened browser for Windows and Linux with Ferna Tabs, Ferna PDF Reader and Ferna Screenshots built in.",
+  "version": "0.9.5",
+  "description": "Ferna Sundaree: a security-hardened browser for Windows and Linux with Ferna Tabs and Ferna PDF Studio built in.",
   "main": "src/main/main.js",
   "scripts": {
     "start": "electron .",
@@ -109,7 +109,13 @@
           ]
         }
       ],
-      "icon": "build/icon.ico"
+      "icon": "build/icon.ico",
+      "extraResources": [
+        {
+          "from": "build/pdf-file.ico",
+          "to": "pdf-file.ico"
+        }
+      ]
     },
     "nsis": {
       "oneClick": false,
@@ -217,7 +223,7 @@
         }
       ],
       "syncDesktopName": true,
-      "description": "Secure web browser with Ferna Tabs, PDF Reader and Screenshots"
+      "description": "Secure web browser with Ferna Tabs and Ferna PDF Studio"
     },
     "deb": {
       "packageName": "ferna-sundaree",

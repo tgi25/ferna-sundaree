@@ -85,7 +85,7 @@ const product = `<?xml version="1.0" encoding="utf-8"?>
         ${reg(`${K}\\DefaultIcon`, null, `${exeRef},0`)}
         ${reg(`${K}\\shell\\open\\command`, null, `"${exeRef}"`)}
         ${reg(`${K}\\Capabilities`, 'ApplicationName', 'Ferna Sundaree')}
-        ${reg(`${K}\\Capabilities`, 'ApplicationDescription', 'Security-hardened browser with Ferna Tabs, Ferna PDF Reader and Ferna Screenshots built in.')}
+        ${reg(`${K}\\Capabilities`, 'ApplicationDescription', 'Security-hardened browser with Ferna Tabs and Ferna PDF Studio built in.')}
         ${reg(`${K}\\Capabilities`, 'ApplicationIcon', `${exeRef},0`)}
         ${reg(`${K}\\Capabilities\\URLAssociations`, 'http', 'FernaSundareeURL')}
         ${reg(`${K}\\Capabilities\\URLAssociations`, 'https', 'FernaSundareeURL')}
@@ -101,8 +101,8 @@ const product = `<?xml version="1.0" encoding="utf-8"?>
         ${reg('Software\\Classes\\FernaSundareeHTML', null, 'Ferna Sundaree HTML document')}
         ${reg('Software\\Classes\\FernaSundareeHTML\\DefaultIcon', null, `${exeRef},0`)}
         ${reg('Software\\Classes\\FernaSundareeHTML\\shell\\open\\command', null, `"${exeRef}" "%1"`)}
-        ${reg('Software\\Classes\\FernaSundareePDF', null, 'PDF document (Ferna PDF Reader)')}
-        ${reg('Software\\Classes\\FernaSundareePDF\\DefaultIcon', null, `${exeRef},0`)}
+        ${reg('Software\\Classes\\FernaSundareePDF', null, 'PDF document')}
+        ${reg('Software\\Classes\\FernaSundareePDF\\DefaultIcon', null, '[INSTALLDIR]resources\\pdf-file.ico,0')}
         ${reg('Software\\Classes\\FernaSundareePDF\\shell\\open\\command', null, `"${exeRef}" "%1"`)}
         ${reg(`Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${EXE}`, null, exeRef)}
       </Component>

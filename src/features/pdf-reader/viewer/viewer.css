@@ -477,3 +477,8 @@ a.cite { display: inline-block; font-size: 11px; font-weight: 600; color: var(--
 .ai-review p { margin: 0 0 10px; line-height: 1.55; text-align: justify; }
 .ai-review h4 { margin: 12px 0 4px; font-size: 13px; }
 .ai-presets { display: flex; gap: 6px; flex-wrap: wrap; margin: 2px 0 4px; }
+
+/* ===== v1.6.1: no-GPU chooser ===== */
+.ai-choices { display: flex; flex-direction: column; gap: 8px; margin: 8px 0; }
+.ai-choice { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel-2); cursor: pointer; color: inherit; font: inherit; }
+.ai-choice:hover { border-color: var(--accent, #2563eb); }

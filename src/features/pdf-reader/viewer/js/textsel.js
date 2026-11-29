@@ -234,7 +234,7 @@ export function alignWordsToInk(tc, { canvas, viewport, sx = 1, sy = 1 }) {
     const words = it._run && it.str.trim().split(/\s+/);
     if (!words || words.length < 2 || pxPerUnit < 0.8) { out.push(it); continue; }
     const split = splitByInk(it, words, lum, pxPerUnit);
-    if (split) out.push(...split); else out.push(it);
+    if (split) out.push(...split); else out.push({ ...it, _unsplit: true });
   }
   return { ...tc, items: out };
 }
@@ -335,9 +335,238 @@ function splitByInk(it, words, lum, ppu) {
   return res;
 }
 
+// ====================================================================== 2b. exact glyph positions
+// Ferna PDF Studio knows where every glyph is (its content-stream page model). Each line is rebuilt word by
+// word from those positions — the words are the glyph groups between real gaps — whenever the glyphs spell
+// the same text. This is what makes double-click select exactly one Sinhala word: the page image cannot
+// always show word gaps (vowel signs and conjuncts reach into them) and pdf.js may put spaces inside words.
+// glyphs: [{id, x, y, x2, size, space, dir, invisible, uni}] in PDF user space.
+const STRIP = /[\s​-‍﻿­]/g;
+export function splitByGlyphs(tc, glyphs) {
+  if (!glyphs?.length) return tc;
+  const gl = glyphs.filter((g) => !g.invisible && g.size > 0.5 && Math.abs(g.dir[1]) < 0.05 && g.dir[0] > 0);
+  if (!gl.length) return tc;
+  const items = tc.items;
+  // runs → their consecutive items
+  const runs = [];
+  for (let k = 0; k < items.length; k++) {
+    const it = items[k];
+    const R = runs[runs.length - 1];
+    if (it._run && it._rid != null && R && R.rid === it._rid && R.end === k) { R.items.push(it); R.end = k + 1; }
+    else runs.push({ rid: it._run && it._rid != null ? it._rid : null, items: [it], start: k, end: k + 1 });
+  }
+  const used = new Set();
+  const plans = runs.map((R) => {
+    const P = R.rid != null ? rebuildRun(R.items, items, gl, used) : null;
+    if (globalThis.__glyphStats && R.rid != null) { const S = globalThis.__glyphStats; if (P) S.ok++; else { S.fail++; S.texts.push(R.items.map((q) => q.str).join('')); } }
+    return P;
+  });
+  // letters pdf.js moved to the neighbouring line: the text of one line ends (or starts) with letters that
+  // the glyphs of the next (or previous) line have and its text lacks → they stay where the glyphs are
+  for (let r = 0; r + 1 < plans.length; r++) {
+    const P = plans[r], Q = plans[r + 1];
+    if (!P?.al || !Q?.al) continue;
+    if (P.al.tailA && Q.al.headB.length && alike(P.al.tailA, Q.al.headB.map((x) => x.ch).join(''))) { P.al.tailA = ''; Q.al.useHeadB = true; }
+    if (Q.al.headA && P.al.tailB.length && alike(Q.al.headA, P.al.tailB.map((x) => x.ch).join(''))) { Q.al.headA = ''; P.al.useTailB = true; }
+  }
+  let changed = false;
+  const out = [];
+  runs.forEach((R, r) => {
+    const res = plans[r] && emitRun(plans[r]);
+    if (res) { out.push(...res); changed = true; } else out.push(...R.items);
+  });
+  return changed ? { ...tc, items: out } : tc;
+}
+
+const alike = (x, y) => {
+  const n = (z) => z.replace(STRIP, '').normalize('NFC');
+  x = n(x); y = n(y);
+  if (!x || !y) return false;
+  return x === y || (Math.min(x.length, y.length) >= 3 && (x.includes(y) || y.includes(x))) || editDistance(x, y) <= Math.floor(Math.max(x.length, y.length) / 4);
+};
+function editDistance(a, b) {
+  const d = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = d[0]; d[0] = i;
+    for (let j = 1; j <= b.length; j++) { const t = d[j]; d[j] = Math.min(d[j] + 1, d[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1)); prev = t; }
+  }
+  return d[b.length];
+}
+
+function rebuildRun(its, all, gl, used) {
+  const it = its[0];
+  const { ux, uy, size } = it._run;
+  if (Math.abs(uy) > 0.02 || ux <= 0 || it._ocr) return null;             // upright text only
+  const g = it.transform[5];
+  const e = Math.min(...its.map((q) => q.transform[4]));
+  const eEnd = Math.max(...its.map((q) => q.transform[4] + q.width));
+  // the next run on the same line limits this one (pdf.js widths can be short or long)
+  let limit = Infinity, before = -Infinity;
+  for (const o of all) {
+    if (!o._run || o._rid === it._rid || Math.abs(o.transform[5] - g) > 0.3 * size) continue;
+    const oe = o.transform[4];
+    if (oe > e + 0.5 && oe < limit) limit = oe;
+    if (oe < e - 0.5) before = Math.max(before, oe + Math.max(o.width, 0.5 * size));
+  }
+  const onLine = gl.filter((q) => !used.has(q.id) && Math.abs(q.y - g) < 0.3 * size && q.x < limit - 0.05).sort((a, b) => a.x - b.x || a.id - b.id);
+  const line = [];
+  let reach = Math.max(eEnd, e + size);
+  for (const q of onLine) {
+    if (q.x < e - 0.3 * size) continue;
+    if (q.x > reach + 2 * size) break;
+    line.push(q);
+    reach = Math.max(reach, q.x2, q.x);
+  }
+  // pdf.js may give the first letters or words of a line to the line above: take the unclaimed glyphs
+  // to the left of the first one (up to the previous run on this line)
+  for (let k = onLine.indexOf(line[0]) - 1; line.length && k >= 0; k--) {
+    const q = onLine[k];
+    if (q.x <= before + 0.05 || line[0].x - Math.max(q.x, q.x2) > 2 * size) break;
+    line.unshift(q);
+  }
+  if (line.length < 1) return null;
+  // words: glyph runs separated by a space glyph or a real gap. Glyphs of one word touch (their advances
+  // meet, also in Sinhala); word gaps are 0.2 em or more even in tight justified lines.
+  const thr = 0.1 * size;
+  const groups = [];
+  let cur = null, end = -Infinity;
+  for (const q of line) {
+    if (q.space) { cur = null; continue; }
+    const qs = Math.min(q.x, q.x2), qe = Math.max(q.x, q.x2);
+    if (!cur || qs - end > thr) { cur = { s: qs, e: qe, gs: [q] }; groups.push(cur); }
+    else { cur.e = Math.max(cur.e, qe); cur.gs.push(q); }
+    end = Math.max(end, qe);
+  }
+  if (!groups.length) return null;
+  const text = its.map((q) => q.str).join('');
+  const strWords = text.trim().split(/\s+/);
+  let al = null;
+  // 1. word breaks from the glyphs, letters from the (repaired) page text: align the two character by character
+  if (groups.every((G) => G.gs.every((q) => q.uni != null))) {
+    // glyphs are in drawing order: their own order (visual or logical) decides the repair, not the text's
+    const graw = groups.map((G) => G.gs.slice().sort((a, b) => a.id - b.id).map((q) => q.uni).join('')).join(' ');
+    const gw = clean(graw, SI_RE.test(graw) ? detectVisualOrder(graw) : null).split(' ');
+    if (gw.length === groups.length) al = alignWords(text, gw);
+  }
+  // 2. otherwise the same number of words is enough to place them
+  if (!al && strWords.length !== groups.length) return null;
+  for (const q of line) used.add(q.id);
+  return { it, its, groups, size, g, limit, thr, al, words: al ? null : strWords };
+}
+
+function emitRun({ it, its, groups, size, g, limit, thr, al, words }) {
+  if (al) {
+    words = al.mid.slice();
+    const addB = (list, front) => { for (const x of front ? [...list].reverse() : list) words[x.k] = front ? x.ch + words[x.k] : words[x.k] + x.ch; };
+    // letters only the glyphs have: taken when they were moved here from another line, or when the word
+    // would have no letters at all
+    if (al.useHeadB) addB(al.headB, true); else addB(al.headB.filter((x) => !al.mid[x.k]), true);
+    if (al.useTailB) addB(al.tailB, false); else addB(al.tailB.filter((x) => !al.mid[x.k]), false);
+    if (al.headA) words[0] = al.headA + words[0];
+    if (al.tailA) words[words.length - 1] += al.tailA;
+  }
+  // glyph groups the text has no letters for are left out
+  const keep = words.map((w, i) => (w ? i : -1)).filter((i) => i >= 0);
+  if (!keep.length) return null;
+  groups = keep.map((i) => groups[i]);
+  words = keep.map((i) => words[i]);
+  const last = its[its.length - 1];
+  // a space after the run only if there is a real gap before the next run (a word may continue in another font)
+  const lastEnd = groups[groups.length - 1].e;
+  const trail = /\s$/.test(last.str) && !(limit < Infinity && limit - lastEnd < thr) ? ' ' : '';
+  const res = [];
+  for (let i = 0; i < words.length; i++) {
+    const s0 = groups[i].s, s1 = groups[i].e;                            // the word's own ink: tight highlight
+    if (!(s1 > s0)) return null;
+    const isLast = i + 1 === words.length;
+    res.push({ ...it, str: words[i], width: s1 - s0, transform: [...it.transform.slice(0, 4), s0, g], hasEOL: isLast && !trail ? last.hasEOL : false, _parts: null, _unsplit: false });
+    if (!isLast || trail) {
+      const n1 = isLast ? s1 + 0.25 * size : groups[i + 1].s;            // the space fills the gap to the next word
+      res.push({ ...it, str: ' ', width: Math.max(0.1, n1 - s1), transform: [...it.transform.slice(0, 4), s1, g], hasEOL: isLast ? last.hasEOL : false, _parts: null, _unsplit: false, _gap: true });
+    }
+  }
+  return res;
+}
+
+// Words of a line: the glyphs' words (`parts`, in reading order) with the letters of the repaired page
+// `text` — edit-distance alignment, character by character. Inside the line, letters come from the text
+// (it has the rakaransaya and other glyphs without Unicode). Before the first and after the last common
+// letter, what only one side has is returned separately (headA/tailA: text only, headB/tailB: glyphs
+// only), because pdf.js sometimes gives the first letters of a line to the line above.
+function alignWords(text, parts) {
+  const A = [...text.replace(/\s+/g, '')];
+  const P = parts.map((w) => [...w]);
+  const B = P.flat();
+  const n = A.length, m = B.length;
+  if (!n || !m || n * m > 400000) return null;
+  const wordOf = [];
+  P.forEach((w, k) => w.forEach(() => wordOf.push(k)));
+  // letters that only one side has cost 2 inside the line, 1 before the first / after the last common one
+  const D = new Uint16Array((n + 1) * (m + 1));
+  const W = m + 1;
+  for (let i = 0; i <= n; i++) D[i * W] = i;
+  for (let j = 0; j <= m; j++) D[j] = j;
+  for (let i = 1; i <= n; i++) {
+    for (let j = 1; j <= m; j++) {
+      const sub = D[(i - 1) * W + j - 1] + (A[i - 1] === B[j - 1] ? 0 : 2);
+      D[i * W + j] = Math.min(sub, D[(i - 1) * W + j] + 2, D[i * W + j - 1] + 2);
+    }
+  }
+  let bi = n, bj = m, best = D[n * W + m];
+  for (let j = 0; j < m; j++) if (D[n * W + j] + (m - j) < best) { best = D[n * W + j] + (m - j); bi = n; bj = j; }
+  for (let i = 0; i < n; i++) if (D[i * W + m] + (n - i) < best) { best = D[i * W + m] + (n - i); bi = i; bj = m; }
+  // backtrace (ties: a letter only the text has stays with the letter before it)
+  const ops = [];
+  for (let x = n - 1; x >= bi; x--) ops.push({ a: A[x], b: -1 });
+  for (let y = m - 1; y >= bj; y--) ops.push({ a: null, b: y });
+  let i = bi, j = bj;
+  while (i > 0 && j > 0) {
+    const d = D[i * W + j];
+    if (A[i - 1] === B[j - 1] && d === D[(i - 1) * W + j - 1]) { i--; j--; ops.push({ a: A[i], b: j, eq: true }); }
+    else if (d === D[(i - 1) * W + j] + 2) { i--; ops.push({ a: A[i], b: -1 }); }
+    else if (d === D[i * W + j - 1] + 2) { j--; ops.push({ a: null, b: j }); }
+    else { i--; j--; ops.push({ a: A[i], b: j }); }
+  }
+  while (i > 0) { i--; ops.push({ a: A[i], b: -1 }); }
+  while (j > 0) { j--; ops.push({ a: null, b: j }); }
+  ops.reverse();
+  if (ops.filter((o) => o.eq).length < 0.6 * m) return null;          // not the same text
+  const firstEq = ops.findIndex((o) => o.eq), lastEq = ops.length - 1 - [...ops].reverse().findIndex((o) => o.eq);
+  const al = { mid: P.map(() => ''), headA: '', tailA: '', headB: [], tailB: [] };
+  let k = 0;
+  ops.forEach((o, x) => {
+    const head = x < firstEq, tail = x > lastEq;
+    if (o.b >= 0) {
+      k = wordOf[o.b];
+      if (o.a != null) al.mid[k] += o.a;                             // the repaired text's letter
+      else if (head) al.headB.push({ k, ch: B[o.b] });
+      else if (tail) al.tailB.push({ k, ch: B[o.b] });
+      return;                                                         // inside: a glyph-only letter is dropped
+    }
+    if (head) al.headA += o.a; else if (tail) al.tailA += o.a; else al.mid[k] += o.a;
+  });
+  return al;
+}
+
 let _gseg = null, _wseg = null;
 const gseg = () => (_gseg ||= new Intl.Segmenter(undefined, { granularity: 'grapheme' }));
 const wseg = () => (_wseg ||= new Intl.Segmenter(undefined, { granularity: 'word' }));
+
+// Word segments. ICU has no Sinhala word list and breaks Sinhala words between syllables ("වන්" | "නේ"),
+// so adjacent word pieces are joined when Sinhala meets Sinhala: a Sinhala word runs from space to space.
+const SIW = /[\u0D80-\u0DFF\u200C\u200D]/;
+function wordSegs(text) {
+  const out = [];
+  for (const s of wseg().segment(text)) {
+    const P = out[out.length - 1];
+    if (P && P.isWordLike && s.isWordLike && SIW.test(P.segment.slice(-1)) && SIW.test(s.segment[0])) { P.segment += s.segment; continue; }
+    // a lone Sinhala sign (ZWJ, al-lakuna) that ICU did not count as word-like joins its word
+    if (P && P.isWordLike && !s.isWordLike && /^[\u0D80-\u0DFF\u200C\u200D]+$/.test(s.segment)) { P.segment += s.segment; continue; }
+    if (P && !P.isWordLike && s.isWordLike && /^[\u0D80-\u0DFF\u200C\u200D]+$/.test(P.segment) && SIW.test(s.segment[0])) { P.segment += s.segment; P.isWordLike = true; continue; }
+    out.push({ index: s.index, segment: s.segment, isWordLike: s.isWordLike });
+  }
+  return out;
+}
 function graphemeCount(s) { let n = 0; for (const _ of gseg().segment(s)) n++; return n; }
 
 // Text "up" vector (PDF space) of a text-layer span, from the rotation pdf.js gave it.
@@ -533,13 +762,13 @@ export class TextSelection {
     const text = c.node.data;
     const at = Math.min(c.offset, Math.max(0, text.length - 1));
     let seg = null;
-    for (const s of wseg().segment(text)) {
+    for (const s of wordSegs(text)) {
       if (at >= s.index && at < s.index + s.segment.length) { seg = s; break; }
     }
     if (!seg) return { start: c, end: c };
     // caret right after a word, on a space → take the word before it
     if (!seg.isWordLike && c.offset > 0 && c.offset === seg.index) {
-      for (const s of wseg().segment(text)) if (s.index + s.segment.length === c.offset && s.isWordLike) { seg = s; break; }
+      for (const s of wordSegs(text)) if (s.index + s.segment.length === c.offset && s.isWordLike) { seg = s; break; }
     }
     let start = { node: c.node, offset: seg.index, it: c.it }, end = { node: c.node, offset: seg.index + seg.segment.length, it: c.it };
     if (seg.isWordLike) {
@@ -549,7 +778,7 @@ export class TextSelection {
       while (start.offset === 0 && i > 0) {
         const P = items[i - 1], t = P.node.data;
         if (/\s$/.test(t) || c.it.u0 - P.u1 > 0.2 * (L.v1 - L.v0)) break;
-        const last = [...wseg().segment(t)].pop();
+        const last = [...wordSegs(t)].pop();
         if (!last?.isWordLike) break;
         start = { node: P.node, offset: last.index, it: P };
         if (last.index > 0) break;
@@ -559,7 +788,7 @@ export class TextSelection {
       while (end.offset === end.node.data.length && i < items.length - 1) {
         const N = items[i + 1], t = N.node.data;
         if (/\s$/.test(end.node.data) || N.u0 - items[i].u1 > 0.2 * (L.v1 - L.v0)) break;
-        const firstSeg = wseg().segment(t)[Symbol.iterator]().next().value;
+        const firstSeg = wordSegs(t)[0];
         if (!firstSeg?.isWordLike) break;
         end = { node: N.node, offset: firstSeg.segment.length, it: N };
         if (firstSeg.segment.length < t.length) break;

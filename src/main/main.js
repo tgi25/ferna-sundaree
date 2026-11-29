@@ -67,6 +67,21 @@ const { FernaWindow, NEWTAB, isInternal } = require('./window');
 const ROOT = path.join(__dirname, '..');
 const PAGES = path.join(ROOT, 'pages');
 const FEATURES = path.join(ROOT, 'features');
+
+// An error in the browser's own code must never stop the browser: without a handler Electron shows
+// a modal "A JavaScript error occurred in the main process" box that blocks every window until it
+// is dismissed. Errors are written to errors.log in the profile (the newest 200) instead.
+const mainErrors = [];
+function noteMainError(kind, err) {
+  const line = `${new Date().toISOString()} ${kind}: ${(err && err.stack) || err}`;
+  console.error(line);
+  mainErrors.push(line);
+  if (mainErrors.length > 200) mainErrors.shift();
+  try { if (typeof DATA_DIR === 'string' && DATA_DIR) fs.writeFileSync(path.join(DATA_DIR, 'errors.log'), mainErrors.join('\n') + '\n'); } catch { /* not ready yet */ }
+}
+process.on('uncaughtException', e => noteMainError('uncaught', e));
+process.on('unhandledRejection', e => noteMainError('unhandled rejection', e));
+
 const VERSION = require(path.join(ROOT, '..', 'package.json')).version;
 
 const DEFAULT_SETTINGS = {
@@ -775,7 +790,11 @@ function hardenSession(ses, { private: isPrivate = false } = {}) {
   ses.setDevicePermissionHandler(() => false);
   // Screen sharing (video calls, presentations): you choose a screen, a window or a tab.
   ses.setDisplayMediaRequestHandler((request, callback) => {
-    ctx.pickShare(request).then(choice => callback(choice || {})).catch(() => callback({}));
+    // Answered exactly once (Electron refuses a second answer). If the chosen source has gone in
+    // the meantime (a tab closed), Electron reports it while taking the answer: noted, not re-sent.
+    ctx.pickShare(request).catch(() => null).then(choice => {
+      try { callback(choice || {}); } catch (e) { console.warn('screen sharing:', e && e.message); }
+    });
   }, { useSystemPicker: false });
 
   ses.webRequest.onBeforeRequest((details, cb) => {
@@ -871,7 +890,7 @@ const MIME = {
 const BASE_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: ferna: https: http:; " +
   "connect-src 'self'; font-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 const PDF_CSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; " +
-  "img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; " +
+  "img-src 'self' data: blob:; font-src 'self' data: blob:; media-src 'self' blob:; " +
   "connect-src 'self' blob: data: https://api.anthropic.com https://api.openai.com https://huggingface.co https://*.hf.co https://*.huggingface.co https://raw.githubusercontent.com http://localhost:* http://127.0.0.1:*; " +
   "object-src 'none'; frame-ancestors 'none'; base-uri 'none'";
 
@@ -1393,7 +1412,7 @@ function registerCommands() {
     pdfReader: fs.existsSync(PDF_VIEWER), rejectedIpc: ipc.rejected.length, widevine: ctx.widevine, profile: ctx.profile,
     features: {
       tabs: 'Ferna Tabs 1.16.0 rules, built into the tab strip (workspaces, common bar, pinned sites, list at pointer)',
-      pdf: ctx.hasPdfReader ? 'Ferna PDF Reader 1.6.0 (with the 1.6.2 large-file annotation fix)' : 'not installed (Chromium viewer)',
+      pdf: ctx.hasPdfReader ? 'Ferna PDF Studio 1.3.0 (edit text in place, review, page tools, forms, redaction, Sinhala word selection; pages pre-rendered)' : 'not installed (Chromium viewer)',
     },
   }));
   // Profiles, installed apps, spell-check languages, workspace logins (0.5).
@@ -1591,7 +1610,10 @@ function registerCommands() {
   C('pdf:read', ['string'], ['pdf'], async (c, url) => {
     if (/^file:/i.test(url)) {
       const { fileURLToPath } = require('url');
-      return new Uint8Array(fs.readFileSync(fileURLToPath(url)));
+      const file = fileURLToPath(url);
+      const bytes = new Uint8Array(fs.readFileSync(file));
+      if (/\.pdf$/i.test(file) && ctx.pdfAddRecent) ctx.pdfAddRecent(path.normalize(file), senderWindow(c)); // File → Open recent
+      return bytes;
     }
     if (!/^https?:/i.test(url)) throw new Error('Unsupported address');
     const w = senderWindow(c);
@@ -1646,6 +1668,7 @@ function registerCommands() {
         const data = Buffer.concat(h.chunks);
         if (Number.isFinite(msg.size) && msg.size !== data.length) throw new Error('Incomplete data');
         require('./store').atomicWrite(h.path, data);
+        if (ctx.pdfAddRecent) ctx.pdfAddRecent(h.path, senderWindow(c));
         return { ok: true, path: h.path, size: data.length };
       }
       case 'abort': helper.delete(id); return { ok: true };
@@ -1653,6 +1676,7 @@ function registerCommands() {
         const p = pdfPath(msg.path);
         const st = fs.statSync(p);
         const off = Math.max(0, Number(msg.offset) || 0);
+        if (off === 0 && ctx.pdfAddRecent) ctx.pdfAddRecent(p, senderWindow(c)); // File → Open recent
         const len = Math.max(0, Math.min(Number(msg.length) || 524288, 8 * 1024 * 1024, st.size - off));
         const fd = fs.openSync(p, 'r');
         try {
@@ -1695,6 +1719,128 @@ function registerCommands() {
     require('./store').atomicWrite(file, Buffer.from(bytes));
     return file;
   });
+  // ---- Ferna PDF Studio features in the reader (editing, review, page tools, ribbon, menus)
+  const pdfDir = c => { const t = senderTab(c); try { const u = t && require('./workspaces').pageUrlOf(t.url); if (/^file:/i.test(u || '')) return path.dirname(require('url').fileURLToPath(u)); } catch { /* ignore */ } return ctx.downloadsDir(); };
+  const pdfRecent = () => (Array.isArray(ctx.pdfStore.data.recent) ? ctx.pdfStore.data.recent : (ctx.pdfStore.data.recent = []));
+  const pdfAddRecent = ctx.pdfAddRecent = (p, w) => { if (w && w.private) return; const r = pdfRecent().filter(x => x !== p); r.unshift(p); ctx.pdfStore.data.recent = r.slice(0, 12); ctx.pdfStore.save(); };
+  const PDF_MANUAL = path.join(FEATURES, 'pdf-reader', 'Ferna-PDF-Studio-Manual.pdf');
+  const pdfOpen = (c, paths) => {
+    const w = senderWindow(c); const t = senderTab(c);
+    let at = t ? w.tabs.indexOf(t) + 1 : undefined;
+    for (const p of paths) {
+      // The manual ships inside the browser: opened from its internal address, read-only.
+      if (p === PDF_MANUAL) { w.newTab(ctx.pdfViewerUrl('ferna://pdf/Ferna-PDF-Studio-Manual.pdf'), { index: at, opener: t }); continue; }
+      if (typeof p !== 'string' || !path.isAbsolute(p) || !/\.pdf$/i.test(p) || !fs.existsSync(p)) continue;
+      w.newTab(ctx.pdfViewerUrl(require('url').pathToFileURL(p).toString()), { index: at, opener: t });
+      if (at !== undefined) at++;
+    }
+    return true;
+  };
+  const pdfPending = new Map(); // tab id → { name, bytes } for a new, unsaved document (merge result, extracted pages)
+  const PDF_UI = { quickBar: true, ribbonTabs: true, ribbonPinned: true };
+  const pdfUi = () => ({ ...PDF_UI, ...(ctx.pdfStore.data.ui || {}) });
+  const pdfBroadcast = (cmd, arg) => { for (const w of ctx.windows) for (const t of w.tabs) { const wc = t.view && !t.view.webContents.isDestroyed() ? t.view.webContents : null; if (wc && /^ferna:\/\/pdf\//i.test(wc.getURL())) wc.send('pdf-command', { cmd, arg }); } };
+  const pdfSetUi = change => {
+    const clean = {};
+    for (const k of Object.keys(PDF_UI)) if (typeof change[k] === 'boolean') clean[k] = change[k];
+    ctx.pdfStore.data.ui = { ...pdfUi(), ...clean };
+    ctx.pdfStore.save();
+    pdfBroadcast('uiPrefs', pdfUi());
+    return pdfUi();
+  };
+  ctx.pdfCommand = (tab, cmd, arg) => { const wc = tab && tab.view && !tab.view.webContents.isDestroyed() ? tab.view.webContents : null; if (wc) wc.send('pdf-command', { cmd, arg }); };
+  C('pdf:userName', [], ['pdf'], () => { try { return require('os').userInfo().username; } catch { return ''; } });
+  C('pdf:findFont', ['object'], ['pdf'], (c, q) => require('./pdffonts').findFont(q || {}, path.join(app.getPath('userData'), 'pdf-font-index.json')));
+  C('pdf:manualPath', [], ['pdf'], () => (fs.existsSync(PDF_MANUAL) ? PDF_MANUAL : null));
+  C('pdf:recent', [], ['pdf'], () => pdfRecent().filter(p => fs.existsSync(p)));
+  C('pdf:openPath', ['string'], ['pdf'], (c, p) => pdfOpen(c, [p]));
+  C('pdf:openPaths', ['array'], ['pdf'], (c, paths) => pdfOpen(c, paths.slice(0, 50)));
+  C('pdf:openBytesInNewTab', ['string', 'bytes'], ['pdf'], (c, name, bytes) => {
+    const w = senderWindow(c); const t = senderTab(c);
+    const nt = w.newTab('ferna://pdf/viewer/viewer.html', { index: t ? w.tabs.indexOf(t) + 1 : undefined, opener: t });
+    pdfPending.set(nt.id, { name: path.basename(name || 'Untitled.pdf'), bytes: Buffer.from(bytes) });
+    return true;
+  });
+  C('pdf:takePendingBytes', [], ['pdf'], c => {
+    const t = senderTab(c);
+    const p = t && pdfPending.get(t.id);
+    if (!p) return null;
+    pdfPending.delete(t.id);
+    return { name: p.name, bytes: new Uint8Array(p.bytes) };
+  });
+  C('pdf:pickImage', [], ['pdf'], async c => {
+    const r = await dialog.showOpenDialog(senderWindow(c).win, { properties: ['openFile'], filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg'] }] });
+    if (r.canceled || !r.filePaths[0]) return null;
+    const p = r.filePaths[0];
+    if (fs.statSync(p).size > 64 * 1024 * 1024) throw new Error('That image is too large');
+    return { name: path.basename(p), bytes: new Uint8Array(fs.readFileSync(p)) };
+  });
+  C('pdf:pickPdfs', ['bool?'], ['pdf'], async (c, multi = true) => {
+    const r = await dialog.showOpenDialog(senderWindow(c).win, { defaultPath: pdfDir(c), properties: multi !== false ? ['openFile', 'multiSelections'] : ['openFile'], filters: [{ name: 'PDF documents', extensions: ['pdf'] }] });
+    if (r.canceled) return [];
+    return r.filePaths.slice(0, 50).map(p => ({ name: path.basename(p), path: p, bytes: new Uint8Array(fs.readFileSync(p)) }));
+  });
+  const safeName = n => path.basename(String(n || 'document')).replace(/[<>:"|?*\u0000-\u001f\\/]+/g, '_') || 'document';
+  C('pdf:saveFile', ['string', 'bytes', 'string?'], ['pdf'], async (c, name, bytes, ext) => {
+    const e = /^[a-z0-9]{1,8}$/i.test(ext || '') ? ext.toLowerCase() : 'pdf';
+    const r = await dialog.showSaveDialog(senderWindow(c).win, { defaultPath: path.join(pdfDir(c), safeName(name)), filters: [{ name: `${e.toUpperCase()} file`, extensions: [e] }] });
+    if (r.canceled || !r.filePath) return null;
+    require('./store').atomicWrite(r.filePath, Buffer.from(bytes));
+    return r.filePath;
+  });
+  // A folder chosen in a dialog may then receive files (pages exported as images); only that folder.
+  const pdfFolders = new Map(); // webContents id → folders the person chose
+  C('pdf:pickFolder', [], ['pdf'], async c => {
+    const r = await dialog.showOpenDialog(senderWindow(c).win, { defaultPath: pdfDir(c), properties: ['openDirectory', 'createDirectory'] });
+    if (r.canceled || !r.filePaths[0]) return null;
+    if (!pdfFolders.has(c.wc.id)) { pdfFolders.set(c.wc.id, new Set()); c.wc.once('destroyed', () => pdfFolders.delete(c.wc.id)); }
+    pdfFolders.get(c.wc.id).add(path.normalize(r.filePaths[0]));
+    return r.filePaths[0];
+  });
+  C('pdf:writeInFolder', ['string', 'string', 'bytes'], ['pdf'], (c, dir, name, bytes) => {
+    const d = path.normalize(dir);
+    if (!pdfFolders.get(c.wc.id)?.has(d)) throw new Error('Choose the folder first');
+    const file = path.join(d, safeName(name));
+    require('./store').atomicWrite(file, Buffer.from(bytes));
+    return file;
+  });
+  C('pdf:state', ['object'], ['pdf'], (c, st) => {
+    const w = senderWindow(c); const t = senderTab(c);
+    if (!t) return false;
+    if ('dirty' in st && !!st.dirty !== !!t.pdfDirty) { t.pdfDirty = !!st.dirty; w.pushState(); }
+    if (typeof st.path === 'string' && path.isAbsolute(st.path) && /\.pdf$/i.test(st.path)) pdfAddRecent(path.normalize(st.path), w);
+    return true;
+  });
+  C('pdf:uiPrefs', [], ['pdf'], () => pdfUi());
+  C('pdf:setUiPrefs', ['object'], ['pdf'], (c, change) => pdfSetUi(change));
+  C('pdf:toggleAllBars', ['bool?'], ['pdf'], (c, force) => {
+    const u = pdfUi();
+    const any = u.quickBar || u.ribbonTabs;
+    const show = typeof force === 'boolean' ? force : !any;
+    if (!show) ctx.pdfStore.data.uiSaved = { quickBar: u.quickBar, ribbonTabs: u.ribbonTabs };
+    const back = ctx.pdfStore.data.uiSaved && (ctx.pdfStore.data.uiSaved.quickBar || ctx.pdfStore.data.uiSaved.ribbonTabs) ? ctx.pdfStore.data.uiSaved : { quickBar: true, ribbonTabs: true };
+    return pdfSetUi(show ? back : { quickBar: false, ribbonTabs: false });
+  });
+  const pdfMenus = require('./pdfmenu');
+  const tabTopLeft = (w, t) => { const b = t && t.view ? t.view.getBounds() : { x: 0, y: 0 }; return { x: b.x, y: b.y }; };
+  C('pdf:popupMenu', ['string'], ['pdf'], (c, name) => {
+    const w = senderWindow(c); const t = senderTab(c);
+    const m = pdfMenus.menu(w, t, name, { recent: pdfRecent().filter(p => fs.existsSync(p)), clearRecent: () => { ctx.pdfStore.data.recent = []; ctx.pdfStore.save(); }, openFiles: ps => pdfOpen({ wc: c.wc }, ps), manual: () => pdfOpen({ wc: c.wc }, [PDF_MANUAL]), toolbars: () => pdfMenus.toolbarItems(pdfUi(), pdfSetUi, f => ctx.pdfCommand(t, 'toggleBars')) });
+    if (!m) return false;
+    const p = tabTopLeft(w, t);
+    m.popup({ window: w.win, x: Math.round(p.x + 8), y: Math.round(p.y + 4) });
+    return true;
+  });
+  C('pdf:barsMenu', ['num', 'num'], ['pdf'], (c, x, y) => {
+    const w = senderWindow(c); const t = senderTab(c);
+    const p = tabTopLeft(w, t);
+    Menu.buildFromTemplate(pdfMenus.toolbarItems(pdfUi(), pdfSetUi, () => ctx.pdfCommand(t, 'toggleBars'))).popup({ window: w.win, x: Math.round(p.x + x), y: Math.round(p.y + y) });
+    return true;
+  });
+  // Keys the viewer passes on (it handles most of its own): the browser's tab and window commands.
+  const SHELL_KEYS = { fullScreen: 'fullscreen', nextTab: 'nextTab', prevTab: 'prevTab', newTab: 'newTab', newWindow: 'newWindow', closeTab: 'closeTab', devTools: 'devtools', toggleTab: 'recentTab', allTabs: 'tabsAtPointer' };
+  C('pdf:shellKey', ['string'], ['pdf'], (c, name) => { const cmd = SHELL_KEYS[name]; if (!cmd) return false; senderWindow(c).run(cmd); return true; });
+
   C('pdf:saveAs', ['string', 'bytes'], ['pdf'], async (c, name, bytes) => {
     const w = senderWindow(c);
     const r = await dialog.showSaveDialog(w.win, { defaultPath: path.join(ctx.downloadsDir(), path.basename(name).replace(/[\\/:*?"<>|]+/g, '_')), filters: [{ name: 'PDF', extensions: ['pdf'] }] });

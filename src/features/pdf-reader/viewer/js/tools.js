@@ -611,7 +611,7 @@ export class Tools extends Emitter {
     const node = anc.nodeType === 1 ? anc : anc.parentElement;
     if (!node || !this.viewer.viewerDiv.contains(node)) return null;
     range = trimRange(range, this.viewer.viewerDiv);   // marks cover visible characters only
-    const text = range.toString().trim();
+    const text = (window.__studioSelText ? window.__studioSelText(range) : range.toString()).trim();
     if (!text) return null;
     const byPage = new Map();
     for (const r of range.getClientRects()) {

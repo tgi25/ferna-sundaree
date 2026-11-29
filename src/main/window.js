@@ -29,6 +29,8 @@ const liveWc = v => { const wc = v && v.webContents; return wc && !wc.isDestroye
 // resolved yet, empty response.
 const TRANSIENT_NET_ERRORS = new Set([-100, -101, -105, -118, -137, -324]);
 
+const PDF_OWN_KEYS = new Set(['savePage', 'print', 'find', 'history', 'bookmark', 'bookmarkManager', 'bookmarksPanel', 'focusMode', 'pip', 'addToReadingList', 'zoomIn', 'zoomOut', 'zoomReset']);
+
 class FernaWindow {
   constructor(ctx, opts = {}) {
     this.ctx = ctx;
@@ -77,7 +79,15 @@ class FernaWindow {
     this.win.on('enter-full-screen', () => this.relayout());
     this.win.on('leave-full-screen', () => this.relayout());
     this.win.on('focus', () => ctx.setLastFocused(this));
-    this.win.on('close', () => { this.windowClosing = true; ctx.onWindowClosing(this); });
+    this.win.on('close', e => {
+      // PDFs edited in this window and not saved: ask before they are lost.
+      if (!this._pdfCloseOk && this.tabs.some(t => t.pdfDirty)) {
+        e.preventDefault();
+        this.confirmPdfClose(this.tabs.filter(t => t.pdfDirty)).then(ok => { if (ok && !this.win.isDestroyed()) { this._pdfCloseOk = true; this.win.close(); } });
+        return;
+      }
+      this.windowClosing = true; ctx.onWindowClosing(this);
+    });
     this.win.on('closed', () => this.destroy());
 
     // Restore or open the first tab(s).
@@ -295,7 +305,8 @@ class FernaWindow {
     });
     wc.on('enter-html-full-screen', () => { this.htmlFullscreen = true; this.win.setFullScreen(true); this.relayout(); });
     wc.on('leave-html-full-screen', () => { this.htmlFullscreen = false; this.win.setFullScreen(false); this.relayout(); });
-    wc.on('zoom-changed', (e, dir) => this.run(dir === 'in' ? 'zoomIn' : 'zoomOut'));
+    // (A PDF tab zooms its document itself: Ctrl+wheel there is the viewer's.)
+    wc.on('zoom-changed', (e, dir) => { if (!/^ferna:\/\/pdf\//i.test(wc.getURL())) this.run(dir === 'in' ? 'zoomIn' : 'zoomOut'); });
 
     // Never let a web view reach ferna:// (or an internal view reach the web):
     // swap the view instead, so a web page can never end up with Ferna's preload.
@@ -486,9 +497,13 @@ class FernaWindow {
     }).catch(() => {});
   }
 
-  closeTab(tab) {
+  closeTab(tab, { force = false } = {}) {
     const i = this.tabs.indexOf(tab);
     if (i < 0) return;
+    if (tab.pdfDirty && !force && !this.windowClosing) {
+      this.confirmPdfClose([tab]).then(ok => { if (ok) this.closeTab(tab, { force: true }); });
+      return;
+    }
     const visibleBefore = this.activeId === tab.id ? this.visibleOrder() : null;
     if (!this.private && tab.url) {
       this.closed.push({ url: tab.url, index: i, wsOverride: tab.wsOverride, title: tab.title });
@@ -953,7 +968,7 @@ class FernaWindow {
       dark: ctx.isDark(),
       focus: this.focus,
       tabs: this.tabs.map(x => ({
-        id: x.id, title: x.title, url: x.pendingUrl || x.url, favicon: this.iconFor(x), loading: x.loading, audible: x.audible,
+        id: x.id, title: (x.pdfDirty ? '• ' : '') + x.title, unsaved: !!x.pdfDirty, url: x.pendingUrl || x.url, favicon: this.iconFor(x), loading: x.loading, audible: x.audible,
         muted: x.muted, crashed: x.crashed, sleeping: !x.view, ws: this.tabWorkspace(x), wsOverride: x.wsOverride, lastActive: x.lastActive || x.created || 0,
       })),
       // Ferna Tabs 1.16: the last tabs closed (newest first), other windows (to gather tabs from).
@@ -1014,6 +1029,35 @@ class FernaWindow {
 
   // ---------- keyboard & commands ----------
 
+  /**
+   * PDFs with changes that are not saved: Save, Don't save or Cancel (Ferna PDF Studio editing
+   * and reviewing happen in the tab). Resolves true when the tabs may close.
+   */
+  async confirmPdfClose(tabs) {
+    if (this._pdfAsking) return false;
+    this._pdfAsking = true;
+    try {
+      const one = tabs.length === 1;
+      if (one) this.activate(tabs[0]);
+      const r = await dialog.showMessageBox(this.win, {
+        type: 'question', buttons: ['Save', "Don't save", 'Cancel'], defaultId: 0, cancelId: 2, noLink: true,
+        message: one ? `Save the changes to “${tabs[0].title || 'this PDF'}”?` : `Save the changes to ${tabs.length} PDFs?`,
+        detail: 'Your edits, comments and review are lost if you don\'t save them.',
+      });
+      if (r.response === 2) return false;
+      if (r.response === 1) { for (const t of tabs) t.pdfDirty = false; return true; }
+      for (const t of tabs) {
+        const wc = liveWc(t.view);
+        if (!wc) continue;
+        this.activate(t);
+        const saved = await wc.executeJavaScript('window.__studio ? window.__studio.saveAndReport() : true', true).catch(() => false);
+        if (!saved) return false; // Save was cancelled or failed: keep the tab
+        t.pdfDirty = false;
+      }
+      return true;
+    } finally { this._pdfAsking = false; }
+  }
+
   onKey(e, input, wc) {
     const cmd = this.ctx.shortcuts.commandFor(input);
     if (this.exam && this.ctx.examKey && wc !== this.overlay.webContents && this.ctx.examKey(this, e, input, cmd)) return;
@@ -1023,6 +1067,10 @@ class FernaWindow {
       if (x) { e.preventDefault(); this.ctx.ext.runCommand(this, x); }
       return;
     }
+    // A PDF tab handles its document's keys itself (Ferna PDF Studio): save, print, find, zoom,
+    // find and replace (Ctrl+H), bookmarks in the PDF (Ctrl+D), organise pages (Ctrl+Shift+O),
+    // read aloud (Ctrl+Shift+Y), its toolbars (Ctrl+Shift+F) and its menus (Alt+P, Alt+R).
+    if (PDF_OWN_KEYS.has(cmd) && wc !== this.ui.webContents && wc !== this.overlay.webContents && /^ferna:\/\/pdf\//i.test(wc.getURL())) return;
     if (wc === this.overlay.webContents) {
       // The overlay handles its own keys except the toggles that open/close it.
       if (!['tabOverview', 'tabsAtPointer', 'commandPalette', 'zoomPanel'].includes(cmd)) return;

@@ -106,13 +106,29 @@ export class AIEngine extends Emitter {
   }
 
   // ------------------------------------------------------------------ capability checks
+  // WebGPU check: tries every adapter type; f16 = the GPU supports half-precision shaders (q4f16 models)
   static async webgpu() {
-    try {
-      if (!navigator.gpu) return { ok: false, why: IS_FIREFOX ? 'WebGPU is not available in this Firefox (it is on by default in Firefox 141+ on Windows; update Firefox).' : 'This browser has no WebGPU.' };
-      const a = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-      if (!a) return { ok: false, why: 'WebGPU is available but no suitable graphics adapter was found.' };
-      return { ok: true, adapter: a.info?.description || a.info?.vendor || '' };
-    } catch (e) { return { ok: false, why: e.message }; }
+    if (AIEngine._gpu) return AIEngine._gpu;
+    const res = await (async () => {
+      try {
+        if (!navigator.gpu) return { ok: false, why: IS_FIREFOX ? 'WebGPU is not available in this Firefox (it is on by default in Firefox 141+ on Windows; update Firefox).' : 'This browser has WebGPU switched off or does not support it.' };
+        let a = null;
+        for (const o of [{ powerPreference: 'high-performance' }, {}, { powerPreference: 'low-power' }]) {
+          try { a = await navigator.gpu.requestAdapter(o); } catch { a = null; }
+          if (a) break;
+        }
+        if (!a) return { ok: false, why: 'No compatible graphics card (GPU) was found by the browser. Hardware acceleration may be switched off, or the graphics driver is not supported.' };
+        return { ok: true, adapter: a.info?.description || a.info?.vendor || '', f16: a.features?.has?.('shader-f16') ?? false };
+      } catch (e) { return { ok: false, why: e.message }; }
+    })();
+    if (res.ok) AIEngine._gpu = res;
+    return res;
+  }
+
+  // The model actually loaded: the q4f32 build when the GPU has no half-precision support
+  async effectiveModel(id = this.model) {
+    const g = await AIEngine.webgpu();
+    return g.ok && !g.f16 ? id.replace('q4f16_1', 'q4f32_1') : id;
   }
 
   static async chromeAI() {
@@ -123,13 +139,13 @@ export class AIEngine extends Emitter {
   }
 
   async isModelCached(id = this.model) {
-    try { const w = await loadWebLLM(); return await w.hasModelInCache(id); } catch { return false; }
+    try { const w = await loadWebLLM(); return await w.hasModelInCache(await this.effectiveModel(id)); } catch { return false; }
   }
 
   async deleteModel(id) {
     const w = await loadWebLLM();
     if (this._engineModel === id) await this.unload();
-    await w.deleteModelAllInfoInCache(id);
+    await w.deleteModelAllInfoInCache(await this.effectiveModel(id));
   }
 
   async unload() {
@@ -165,10 +181,19 @@ export class AIEngine extends Emitter {
         if (this._engine && this._engineModel !== this.model) await this.unload();
         this._set('loading', 'Preparing the model…', 0);
         const w = await loadWebLLM();
-        this._worker = new Worker(new URL('./llm-worker.js', import.meta.url), { type: 'module' });
-        this._engine = await w.CreateWebWorkerMLCEngine(this._worker, this.model, {
-          initProgressCallback: (r) => this._set('loading', r.text || 'Loading…', r.progress || 0)
-        }, { context_window_size: 4096 });
+        const id = await this.effectiveModel();
+        const progress = { initProgressCallback: (r) => this._set('loading', r.text || 'Loading…', r.progress || 0) };
+        try {
+          this._worker = new Worker(new URL('./llm-worker.js', import.meta.url), { type: 'module' });
+          this._engine = await w.CreateWebWorkerMLCEngine(this._worker, id, progress, { context_window_size: 4096 });
+        } catch (err) {
+          // some systems expose the GPU to the page but not to workers: run the model on the page instead
+          if (!/compatible GPU|requestAdapter|WebGPU|adapter/i.test(err?.message || '')) throw err;
+          try { this._worker?.terminate(); } catch { /* ignore */ }
+          this._worker = null;
+          this._set('loading', 'Starting the model on the page…', 0);
+          this._engine = await w.CreateMLCEngine(id, progress, { context_window_size: 4096 });
+        }
         this._engineModel = this.model;
       } else if (this.provider === 'chrome') {
         const av = await AIEngine.chromeAI();
@@ -193,9 +218,14 @@ export class AIEngine extends Emitter {
       let msg = (e && e.message) || String(e);
       if (/failed to fetch|networkerror|network error/i.test(msg)) msg = 'Could not download the model — check the internet connection (only needed the first time), then try again.';
       if (/out of memory|OOM|device lost|allocation/i.test(msg)) msg = 'The graphics card ran out of memory. Choose a smaller model in AI settings.';
+      let code = null;
+      if (this.provider === 'webllm' && /compatible GPU|requestAdapter|no WebGPU|WebGPU is not|no compatible graphics|shader-f16/i.test(msg)) {
+        code = 'NOGPU';
+        msg = 'On-device AI cannot run on this computer: the browser found no compatible graphics card (WebGPU). Use a local server or a cloud API instead (AI settings).';
+      }
       if (this.provider === 'webllm') { try { this._worker?.terminate(); } catch { /* ignore */ } this._engine = null; this._engineModel = null; this._worker = null; }
       this._set('error', msg, 0);
-      throw new Error(msg);
+      throw Object.assign(new Error(msg), { code });
     }
   }
 

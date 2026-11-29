@@ -41,11 +41,14 @@ function call(msg, timeoutMs = 20000) {
 }
 
 let availability = null; // cached promise
+let known = null;         // last answer, readable synchronously (null = not asked yet)
 export function helperAvailable(force = false) {
   if (force) availability = null;
-  availability ||= call({ cmd: 'ping' }, 6000).then(() => true, () => { availability = null; return false; });
+  availability ||= call({ cmd: 'ping' }, 6000).then(() => { known = true; return true; }, () => { known = false; availability = null; return false; });
   return availability;
 }
+// Synchronous: was the helper there the last time we asked? (file pickers must open inside the click)
+export function helperKnown() { return known; }
 
 function toBase64(u8) {
   let s = '';

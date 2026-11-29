@@ -422,14 +422,7 @@ export class AIPanel {
     if (e.isReady()) return true;
     if (e.provider === 'webllm' && !(await e.isModelCached())) {
       const gpu = await AIEngine.webgpu();
-      if (!gpu.ok) {
-        const r = await showDialog('AI needs WebGPU', el('div', {}, [
-          el('p', { text: gpu.why }),
-          el('p', { text: IS_FIREFOX ? 'You can use a local AI server such as Ollama or LM Studio instead (AI settings → Local AI server).' : 'You can use Chrome’s built-in AI (Chrome only) or a local AI server such as Ollama or LM Studio instead.' })
-        ]), [{ label: 'Close' }, { label: 'AI settings…', primary: true, value: 's' }]);
-        if (r === 's') this.openSettings();
-        return false;
-      }
+      if (!gpu.ok) { this._noGpu(gpu.why); return false; }
       const m = e.modelInfo;
       const r = await showDialog('Download the AI model?', el('div', {}, [
         el('p', {}, ['The AI features run entirely on this computer using ', el('b', { text: m.label }), '. It is downloaded once (', el('b', { text: m.download }), ') and then works offline, without sending your documents anywhere.']),
@@ -442,9 +435,33 @@ export class AIPanel {
       await e.ensureReady();
       return true;
     } catch (err) {
-      toast(err.message, 6000);
+      if (err.code === 'NOGPU') this._noGpu(err.message);
+      else toast(err.message, 6000);
       return false;
     }
+  }
+
+  // On-device AI is impossible here: explain why and offer the other ways, one click each.
+  async _noGpu(why) {
+    const chrome = IS_FIREFOX ? 'unavailable' : await AIEngine.chromeAI();
+    const choose = (prov) => { back.remove(); this.openSettings(prov); };
+    const card = (prov, title, desc) => el('button', { class: 'ai-choice', type: 'button', onclick: () => choose(prov) }, [el('b', { text: title }), el('span', { class: 'muted small', text: desc })]);
+    const back = el('div', { class: 'dialog-backdrop' });
+    const sysUrl = IS_FIREFOX ? 'about:support (Graphics → WebGPU)' : (navigator.brave ? 'brave://settings/system' : 'chrome://settings/system');
+    back.append(el('div', { class: 'dialog', role: 'dialog' }, [
+      el('h2', { text: 'On-device AI is not available on this computer' }),
+      el('p', { class: 'small', text: why }),
+      el('p', { class: 'small', text: 'Choose another AI — all AI features (Summary, Ask, Quiz, Review) work with each of them:' }),
+      el('div', { class: 'ai-choices' }, [
+        card('server', 'Local AI server — offline, private', 'Ollama, LM Studio or llama.cpp on this computer (free; runs on the CPU too).'),
+        card('anthropic', 'Claude API — cloud', 'Best quality; needs your own Anthropic API key. Text is sent to Anthropic.'),
+        card('openai', 'OpenAI API — cloud', 'Needs your own OpenAI API key. Text is sent to OpenAI.'),
+        chrome !== 'unavailable' ? card('chrome', 'Chrome built-in AI (Gemini Nano)', 'Provided by Chrome on this computer.') : null
+      ]),
+      el('p', { class: 'muted small', text: `To try on-device AI again: turn on “Use graphics acceleration when available” in ${sysUrl}, restart the browser, and update the graphics driver.` }),
+      el('div', { class: 'actions' }, [el('button', { class: 'btn', text: 'Close', onclick: () => back.remove() })])
+    ]));
+    document.body.append(back);
   }
 
   // Before any text goes to a cloud API: explain it once and ask (Firefox: also the data-collection permission).
@@ -479,13 +496,13 @@ export class AIPanel {
   }
 
   // ------------------------------------------------------------------ settings
-  async openSettings() {
+  async openSettings(preselect = null) {
     const s = this.settings;
     const e = this.engine;
     const [gpu, chrome] = await Promise.all([AIEngine.webgpu(), AIEngine.chromeAI()]);
     const radio = (value, title, desc, disabled) => {
       const i = el('input', { type: 'radio', name: 'aiprov', value });
-      i.checked = (s.aiProvider || 'webllm') === value;
+      i.checked = (preselect || s.aiProvider || 'webllm') === value;
       if (disabled) i.disabled = true;
       return el('label', { class: 'ai-prov' + (disabled ? ' disabled' : '') }, [i, el('div', {}, [el('div', { text: title, style: 'font-weight:600' }), el('div', { class: 'muted small', text: desc })])]);
     };

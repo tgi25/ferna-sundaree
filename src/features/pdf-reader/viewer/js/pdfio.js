@@ -3,7 +3,7 @@
 import { IS_FIREFOX } from './platform.js';
 import { helperAvailable, readWithHelper, fileUrlToPath } from './saver.js';
 import { uid, hexToRgb, rgbToHex, smoothQuad, f } from './util.js';
-import { orientedCorners, markupStrokes, bbox, normRect, arrowHead, MARKUP_TYPES } from './annots.js';
+import { orientedCorners, markupStrokes, bbox, normRect, arrowHead, MARKUP_TYPES, calloutJoin, cloudArcs } from './annots.js';
 
 const L = () => PDFLib;
 
@@ -24,7 +24,7 @@ export async function fetchPdf(url, onProgress) {
   if (url.startsWith('file:')) {
     // Firefox never lets extensions read file:// URLs: go straight to the save helper there
     if (!IS_FIREFOX) {
-      try { return await readFileUrl(url, onProgress); } catch (e) { if (!(await helperAvailable())) throw e; }
+      if (!window.__studioHost) try { return await readFileUrl(url, onProgress); } catch (e) { if (!(await helperAvailable())) throw e; }
     }
     if (await helperAvailable()) return readWithHelper(fileUrlToPath(url), onProgress);
     throw new Error(IS_FIREFOX
@@ -52,9 +52,21 @@ export async function fetchPdf(url, onProgress) {
 }
 
 // ------------------------------------------------------------------ import
-const IMPORTABLE = new Set(['/Highlight', '/Underline', '/StrikeOut', '/Squiggly', '/Ink', '/Square', '/Circle', '/Line', '/FreeText', '/Text']);
-const TYPE_FROM = { '/Highlight': 'highlight', '/Underline': 'underline', '/StrikeOut': 'strikeout', '/Squiggly': 'squiggly', '/Ink': 'ink', '/Square': 'rect', '/Circle': 'ellipse', '/Line': 'line', '/FreeText': 'freetext', '/Text': 'note' };
+const IMPORTABLE = new Set(['/Highlight', '/Underline', '/StrikeOut', '/Squiggly', '/Ink', '/Square', '/Circle', '/Line', '/FreeText', '/Text', '/Caret', '/Polygon', '/PolyLine', '/Stamp', '/Redact']);
+const TYPE_FROM = { '/Highlight': 'highlight', '/Underline': 'underline', '/StrikeOut': 'strikeout', '/Squiggly': 'squiggly', '/Ink': 'ink', '/Square': 'rect', '/Circle': 'ellipse', '/Line': 'line', '/FreeText': 'freetext', '/Text': 'note', '/Caret': 'caret', '/Polygon': 'polygon', '/PolyLine': 'polyline', '/Stamp': 'stamp', '/Redact': 'redact' };
 const MAX_IMPORT_BYTES = Infinity; // Ferna Sundaree: 1.6.2 fix, no size limit
+const REVIEW_STATES = new Set(['Accepted', 'Rejected', 'Cancelled', 'Completed', 'None']);
+
+// PDF date string → milliseconds
+export function pdfDate(s) {
+  const m = /D?:?(\d{4})(\d{2})?(\d{2})?(\d{2})?(\d{2})?(\d{2})?([Zz+-])?(\d{2})?'?(\d{2})?/.exec(String(s || ''));
+  if (!m) return null;
+  const [, Y, Mo = '01', D = '01', h = '00', mi = '00', se = '00', z, oh = '00', om = '00'] = m;
+  let t = Date.UTC(+Y, +Mo - 1, +D, +h, +mi, +se);
+  if (z === '+' || z === '-') t -= (z === '+' ? 1 : -1) * ((+oh) * 60 + (+om)) * 60000;
+  else if (!z) t += new Date().getTimezoneOffset() * 60000;
+  return Number.isFinite(t) ? t : null;
+}
 
 function num(o) { return o && typeof o.asNumber === 'function' ? o.asNumber() : (typeof o?.value === 'function' ? o.value() : Number(o)); }
 function nums(arr) {
@@ -112,7 +124,6 @@ const isEncryptedError = (e) => /encrypt/i.test(String(e?.message || e)) || e?.c
 // askPassword(retry:boolean) → Promise<string|null>
 export async function importAnnotations(bytes, askPassword) {
   const { PDFDocument, PDFName, PDFDict, PDFRef } = L();
-  if (bytes.length > MAX_IMPORT_BYTES) return { bytes, annotations: [], stripped: false, note: 'large' };
   let doc;
   let encryption = null;
   try {
@@ -143,6 +154,8 @@ export async function importAnnotations(bytes, askPassword) {
   const annotations = [];
   const N = (s) => PDFName.of(s);
   const pages = doc.getPages();
+  const refIds = new Map();     // "n 0 R" → imported annotation
+  const linked = [];            // replies / review states
   let removed = 0;
   pages.forEach((page, pi) => {
     const annotsArr = page.node.Annots();
@@ -155,12 +168,18 @@ export async function importAnnotations(bytes, askPassword) {
       const st = dict.get(N('Subtype'))?.toString();
       if (!IMPORTABLE.has(st)) continue;
       const flags = num(dict.lookup(N('F'))) || 0;
+      // replies and review states (Text annotations "in reply to" another one) are attached to their parent later
+      const irt = dict.get(N('IRT'));
+      if (st === '/Text' && irt instanceof PDFRef) { linked.push({ ref, dict, irt, page: pi, removeFrom: page }); continue; }
       if (flags & 2) continue; // hidden
-      if (st === '/FreeText' && dict.get(N('IT'))?.toString() === '/FreeTextCallout') continue;
+      if (st === '/Stamp' && !dict.get(N('FernaType'))) continue;     // other programs' stamps stay as they are
       try {
         const a = parseAnnot(dict, st, pi, N);
         if (!a) continue;
+        if (irt instanceof PDFRef) a._irt = irt.toString();
+        a._rt = dict.get(N('RT'))?.toString();
         annotations.push(a);
+        refIds.set(ref.toString(), a);
         toRemove.push(ref);
         const popup = dict.get(N('Popup'));
         if (popup instanceof PDFRef) toRemove.push(popup);
@@ -170,6 +189,49 @@ export async function importAnnotations(bytes, askPassword) {
       if (ref instanceof PDFRef) { page.node.removeAnnot(ref); removed++; }
     }
   });
+  // ---- review structure: replies, states, grouped "replace text" (StrikeOut + Caret)
+  for (const L of linked) {
+    const parent = refIds.get(L.irt.toString());
+    const d = L.dict;
+    const model = d.get(N('StateModel'))?.toString()?.slice(1);
+    const state = text(d.lookup(N('State'))) || d.get(N('State'))?.toString()?.slice(1);
+    const author = text(d.lookup(N('T')));
+    const when = pdfDate(text(d.lookup(N('M')))) || pdfDate(text(d.lookup(N('CreationDate')))) || Date.now();
+    if (!parent) {
+      if (model) { L.removeFrom.node.removeAnnot(L.ref); removed++; continue; }
+      try { const a = parseAnnot(d, '/Text', L.page, N); if (a) { annotations.push(a); L.removeFrom.node.removeAnnot(L.ref); removed++; } } catch { /* ignore */ }
+      continue;
+    }
+    if (model === 'Review' && REVIEW_STATES.has(state)) {
+      parent.statusHistory ||= [];
+      parent.statusHistory.push({ state, author, date: when });
+      parent.statusHistory.sort((x, y) => x.date - y.date);
+      parent.status = parent.statusHistory[parent.statusHistory.length - 1];
+    } else if (model) {
+      parent.marked = state === 'Marked';
+    } else {
+      parent.replies ||= [];
+      parent.replies.push({ id: text(d.lookup(N('NM'))) || uid(), author, text: text(d.lookup(N('Contents'))), date: when });
+      parent.replies.sort((x, y) => x.date - y.date);
+    }
+    L.removeFrom.node.removeAnnot(L.ref);
+    removed++;
+  }
+  // "Replace text" = Caret (replacement text) + StrikeOut grouped with it
+  for (const a of annotations.slice()) {
+    if (a.type === 'strikeout' && a._irt && a._rt === '/Group') {
+      const caret = refIds.get(a._irt);
+      if (caret && caret.type === 'caret') {
+        a.review = 'replace';
+        a.replacement = caret.contents || '';
+        if (!a.contents) a.contents = '';
+        for (const k of ['replies', 'status', 'statusHistory']) if (caret[k] && !a[k]) a[k] = caret[k];
+        if (!a.author) a.author = caret.author;
+        annotations.splice(annotations.indexOf(caret), 1);
+      }
+    }
+  }
+  for (const a of annotations) { delete a._irt; delete a._rt; }
   if (!removed && !encryption) return { bytes, annotations: [], stripped: false, encryption };
   // Encrypted input is always re-saved decrypted (in memory only) so the viewer and the writer can use it.
   const out = await doc.save({ useObjectStreams: false, addDefaultPage: false, updateFieldAppearances: false });
@@ -188,6 +250,15 @@ function parseAnnot(dict, st, page, N) {
     contents: text(g('Contents')),
     author: text(g('T'))
   };
+  const md = pdfDate(text(g('M'))), cd = pdfDate(text(g('CreationDate')));
+  if (md) a.modified = md;
+  if (cd) a.created = cd;
+  const rc = text(g('FernaRC'));
+  if (/^#[0-9a-f]{6}$/i.test(rc)) a.reviewColor = rc;
+  const intent = g('IT')?.toString();
+  if (g('FernaApplied')) a.applied = true;
+  const fnote = text(g('FernaNote'));
+  if (fnote) a.note = fnote;
   const bs = g('BS');
   const w = bs ? num(bs.lookup(N('W'))) : NaN;
   const border = nums(g('Border'));
@@ -213,6 +284,9 @@ function parseAnnot(dict, st, page, N) {
     }
     a.upright = up || [0, 1];
     if (fernaType === '/area') a.area = true;
+    if (type0 === 'strikeout' && intent === '/StrikeOutTextEdit') a.review = 'delete';
+    const frep = g('FernaReplacement');
+    if (type0 === 'strikeout' && frep) { a.review = 'replace'; a.replacement = text(frep); }
     delete a.width;
   } else if (type0 === 'ink') {
     const inkList = g('InkList');
@@ -240,6 +314,14 @@ function parseAnnot(dict, st, page, N) {
   } else if (type0 === 'freetext') {
     if (!rect) return null;
     a.rect = normRect(rect);
+    if (intent === '/FreeTextCallout') {
+      const cl = nums(g('CL'));
+      const box = nums(g('FernaBox'));
+      const rd = nums(g('RD'));
+      if (box && box.length === 4) a.rect = normRect(box);
+      else if (rd && rd.length === 4) a.rect = [a.rect[0] + rd[0], a.rect[1] + rd[1], a.rect[2] - rd[2], a.rect[3] - rd[3]];
+      if (cl && cl.length >= 4) a.callout = [cl[0], cl[1]];
+    }
     a.text = a.contents;
     a.contents = '';
     const da = text(g('DA'));
@@ -251,9 +333,34 @@ function parseAnnot(dict, st, page, N) {
     const up = nums(g('FernaUp'));
     a.upright = up && up.length === 2 ? up : [0, 1];
     delete a.width;
-  } else if (type0 === 'note') {
+  } else if (type0 === 'note' || type0 === 'caret') {
     if (!rect) return null;
     a.rect = normRect(rect);
+    if (type0 === 'caret') a.review = 'insert';
+    delete a.width;
+  } else if (type0 === 'polygon' || type0 === 'polyline') {
+    const v = nums(g('Vertices'));
+    if (!v || v.length < 4) return null;
+    a.pts = v;
+    const be = g('BE');
+    if (type0 === 'polygon' && be && be.lookup && be.lookup(N('S'))?.toString() === '/C') a.type = 'cloud';
+    const ic = g('IC');
+    a.fill = !!(ic && nums(ic)?.length);
+  } else if (type0 === 'stamp') {
+    if (!rect) return null;
+    a.rect = normRect(rect);
+    a.type = fernaType === '/signature' ? 'signature' : 'stamp';
+    a.label = text(g('FernaLabel'));
+    a.sub = text(g('FernaSub'));
+    const img = text(g('FernaImage'));
+    if (img) a.image = img;
+    delete a.width;
+  } else if (type0 === 'redact') {
+    const q = nums(g('QuadPoints'));
+    a.rects = [];
+    if (q && q.length >= 8) for (let i = 0; i + 7 < q.length; i += 8) { const xs = [q[i], q[i + 2], q[i + 4], q[i + 6]], ys = [q[i + 1], q[i + 3], q[i + 5], q[i + 7]]; a.rects.push([Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]); }
+    else if (rect) a.rects.push(normRect(rect));
+    if (!a.rects.length) return null;
     delete a.width;
   }
   return a;
@@ -329,7 +436,7 @@ export async function exportPdf(baseBytes, annotations, rotations, { encryption 
   const doc = await PDFDocument.load(baseBytes, { updateMetadata: false });
   const ctx = doc.context;
   const pages = doc.getPages();
-  let helv = null;
+  let helv = null, helvB = null;
 
   rotations.forEach((r, i) => { if (r != null && pages[i]) pages[i].setRotation(degrees(r)); });
 
@@ -352,6 +459,11 @@ export async function exportPdf(baseBytes, annotations, rotations, { encryption 
       P: page.ref
     };
     if (a.contents) dict.Contents = PDFHexString.fromText(a.contents);
+    if (a.created) dict.CreationDate = PDFString.fromDate(new Date(a.created));
+    if (a.reviewColor) dict.FernaRC = PDFString.of(a.reviewColor);
+    if (a.applied) { dict.F = 32; dict.FernaApplied = true; }
+    if (a.note) dict.FernaNote = PDFHexString.fromText(a.note);
+    if (a.replacement && a.review === 'replace') dict.FernaReplacement = PDFHexString.fromText(a.replacement);
     if (a.author) dict.T = PDFHexString.fromText(a.author);
     let ops = '';
     const res = { ExtGState: { GS0: { Type: 'ExtGState', CA: +f(op), ca: +f(op) } } };
@@ -451,13 +563,129 @@ export async function exportPdf(baseBytes, annotations, rotations, { encryption 
         delete dict.CA;
         break;
       }
+      case 'caret': {
+        dict.Subtype = 'Caret';
+        const [x1, y1, x2, y2] = normRect(a.rect);
+        dict.Rect = [x1, y1, x2, y2].map((v) => +f(v));
+        dict.Sy = 'None';
+        ops = `${rgbOps(a.color, true)}\n1.2 w 1 j\n${f(x1 + 0.6)} ${f(y1 + 0.6)} m ${f((x1 + x2) / 2)} ${f(y2 - 0.6)} l ${f(x2 - 0.6)} ${f(y1 + 0.6)} l S\n`;
+        delete dict.CA;
+        break;
+      }
+      case 'polygon': case 'polyline': case 'cloud': {
+        dict.Subtype = a.type === 'polyline' ? 'PolyLine' : 'Polygon';
+        dict.Vertices = a.pts.map((v) => +f(v));
+        dict.BS = { Type: 'Border', W: +f(a.width || 1), S: 'S' };
+        if (a.type === 'cloud') dict.BE = { S: 'C', I: 1 };
+        const fill = a.fill && a.type !== 'polyline';
+        if (fill) { dict.IC = [cr, cg, cb].map((v) => +f(v)); res.ExtGState.GS0.ca = +f(op * 0.35); }
+        ops = `/GS0 gs\n${rgbOps(a.color, true)}\n${fill ? rgbOps(a.color) + '\n' : ''}${f(a.width || 1)} w 1 J 1 j\n`;
+        const p = a.pts;
+        if (a.type === 'cloud') ops += cloudOps(p);
+        else { ops += `${f(p[0])} ${f(p[1])} m\n`; for (let i = 2; i + 1 < p.length; i += 2) ops += `${f(p[i])} ${f(p[i + 1])} l\n`; if (a.type === 'polygon') ops += 'h\n'; }
+        ops += a.type === 'polyline' ? 'S\n' : fill ? 'B\n' : 'S\n';
+        break;
+      }
+      case 'stamp': case 'signature': {
+        dict.Subtype = 'Stamp';
+        dict.FernaType = a.type;
+        const [x1, y1, x2, y2] = normRect(a.rect);
+        dict.Rect = [x1, y1, x2, y2].map((v) => +f(v));
+        dict.Name = a.type === 'signature' ? 'Ferna-Signature' : 'Ferna-' + String(a.label || 'Stamp').replace(/[^A-Za-z0-9]+/g, '');
+        if (a.label) dict.FernaLabel = PDFHexString.fromText(a.label);
+        if (a.sub) dict.FernaSub = PDFHexString.fromText(a.sub);
+        delete dict.CA;
+        if (a.image) {
+          dict.FernaImage = PDFString.of(a.image);
+          const img = await embedDataUrl(doc, a.image);
+          res.XObject = { Im0: img.ref };
+          ops = `q ${f(x2 - x1)} 0 0 ${f(y2 - y1)} ${f(x1)} ${f(y1)} cm /Im0 Do Q\n`;
+        } else {
+          helvB ||= doc.embedStandardFont(StandardFonts.HelveticaBold);
+          helv ||= doc.embedStandardFont(StandardFonts.Helvetica);
+          res.Font = { HB: helvB.ref, H: helv.ref };
+          const w = x2 - x1, h = y2 - y1;
+          const label = sanitize(helvB, a.label || 'STAMP');
+          const sub = a.sub ? sanitize(helv, a.sub) : '';
+          let fs = Math.min(h * (sub ? 0.42 : 0.6), (w - 8) / Math.max(1, helvB.widthOfTextAtSize(label, 1)));
+          const fs2 = Math.min(h * 0.22, sub ? (w - 8) / Math.max(1, helv.widthOfTextAtSize(sub, 1)) : 99);
+          const lw = Math.max(1, h * 0.05);
+          ops = `${rgbOps(a.color, true)}\n${rgbOps(a.color)}\n${f(lw)} w\n${roundRectOps(x1 + lw, y1 + lw, x2 - lw, y2 - lw, Math.min(h * 0.18, 8))}S\n`;
+          const tw = helvB.widthOfTextAtSize(label, fs);
+          const ty = sub ? y1 + h * 0.46 : y1 + (h - fs * 0.7) / 2;
+          ops += `BT /HB ${f(fs)} Tf ${f(x1 + (w - tw) / 2)} ${f(ty)} Td ${helvB.encodeText(label).toString()} Tj ET\n`;
+          if (sub) { const sw = helv.widthOfTextAtSize(sub, fs2); ops += `BT /H ${f(fs2)} Tf ${f(x1 + (w - sw) / 2)} ${f(y1 + h * 0.16)} Td ${helv.encodeText(sub).toString()} Tj ET\n`; }
+        }
+        break;
+      }
+      case 'redact': {
+        dict.Subtype = 'Redact';
+        const q = [];
+        for (const r of a.rects) { const [x1, y1, x2, y2] = normRect(r); q.push(x1, y2, x2, y2, x1, y1, x2, y1); }
+        dict.QuadPoints = q.map((v) => +f(v));
+        dict.IC = [0, 0, 0];
+        dict.C = [1, 0, 0];
+        ops = `1 0 0 RG 1 w [3 2] 0 d\n` + a.rects.map((r) => { const [x1, y1, x2, y2] = normRect(r); return `${f(x1)} ${f(y1)} ${f(x2 - x1)} ${f(y2 - y1)} re S`; }).join('\n') + '\n';
+        delete dict.CA;
+        break;
+      }
       default: continue;
+    }
+    // Review edits are written the way Acrobat writes them: "delete" = StrikeOut with intent StrikeOutTextEdit;
+    // "replace" = a Caret holding the new text plus that StrikeOut grouped with it (IRT + RT /Group).
+    let groupWith = null;
+    if (a.type === 'strikeout' && (a.review === 'delete' || a.review === 'replace')) {
+      dict.IT = 'StrikeOutTextEdit';
+      if (a.review === 'replace') {
+        const last = normRect(a.rects[a.rects.length - 1]);
+        const h = last[3] - last[1];
+        const crt = [last[2] - h * 0.3, last[1] - h * 0.15, last[2] + h * 0.3, last[1] + h * 0.45];
+        const cdict = {
+          Type: 'Annot', Subtype: 'Caret', Rect: crt.map((v) => +f(v)), C: dict.C, F: 4, Sy: 'None', P: page.ref,
+          NM: PDFHexString.fromText(a.id + '-caret'), M: dict.M, Contents: PDFHexString.fromText(a.replacement || ''),
+          T: dict.T || PDFHexString.fromText(a.author || '')
+        };
+        if (a.created) cdict.CreationDate = PDFString.fromDate(new Date(a.created));
+        const cap = ctx.flateStream(`${rgbOps(a.color, true)}\n1.2 w\n${f(crt[0] + 0.5)} ${f(crt[1] + 0.5)} m ${f((crt[0] + crt[2]) / 2)} ${f(crt[3] - 0.5)} l ${f(crt[2] - 0.5)} ${f(crt[1] + 0.5)} l S\n`, { Type: 'XObject', Subtype: 'Form', BBox: cdict.Rect });
+        cdict.AP = { N: ctx.register(cap) };
+        groupWith = ctx.register(ctx.obj(cdict));
+        page.node.addAnnot(groupWith);
+        dict.IRT = groupWith;
+        dict.RT = 'Group';
+      }
+    }
+    if (a.type === 'freetext' && a.callout) {
+      const [bx1, by1, bx2, by2] = normRect(a.rect);
+      const join = calloutJoin(a);
+      const ux1 = Math.min(bx1, a.callout[0]) - 2, uy1 = Math.min(by1, a.callout[1]) - 2, ux2 = Math.max(bx2, a.callout[0]) + 2, uy2 = Math.max(by2, a.callout[1]) + 2;
+      dict.IT = 'FreeTextCallout';
+      dict.CL = [a.callout[0], a.callout[1], join[0], join[1]].map((v) => +f(v));
+      dict.FernaBox = [bx1, by1, bx2, by2].map((v) => +f(v));
+      dict.RD = [bx1 - ux1, by1 - uy1, ux2 - bx2, uy2 - by2].map((v) => +f(v));
+      dict.Rect = [ux1, uy1, ux2, uy2].map((v) => +f(v));
+      dict.LE = 'OpenArrow';
+      ops += `${rgbOps(a.color, true)}\n0.8 w\n${f(bx1)} ${f(by1)} ${f(bx2 - bx1)} ${f(by2 - by1)} re S\n${f(a.callout[0])} ${f(a.callout[1])} m ${f(join[0])} ${f(join[1])} l S\n`;
     }
     const apDict = { Type: 'XObject', Subtype: 'Form', BBox: dict.Rect, Resources: res };
     const ap = ctx.flateStream(ops, apDict);
     dict.AP = { N: ctx.register(ap) };
     const ref = ctx.register(ctx.obj(dict));
     page.node.addAnnot(ref);
+    // replies and review states, as Text annotations "in reply to" this one (or to its caret)
+    const target = groupWith || ref;
+    const small = (() => { const b = bbox(a); return [b[2], b[3] - 16, b[2] + 16, b[3]].map((v) => +f(v)); })();
+    for (const r of a.replies || []) {
+      const rd = { Type: 'Annot', Subtype: 'Text', Rect: small, IRT: target, P: page.ref, F: 4 | 8 | 16, Open: false, Name: 'Comment',
+        NM: PDFHexString.fromText(r.id || uid()), T: PDFHexString.fromText(r.author || ''), Contents: PDFHexString.fromText(r.text || ''),
+        M: PDFString.fromDate(new Date(r.date || Date.now())), CreationDate: PDFString.fromDate(new Date(r.date || Date.now())), C: dict.C || [1, 0.83, 0] };
+      page.node.addAnnot(ctx.register(ctx.obj(rd)));
+    }
+    for (const stt of a.statusHistory || (a.status ? [a.status] : [])) {
+      const sd = { Type: 'Annot', Subtype: 'Text', Rect: small, IRT: target, P: page.ref, F: 32, Open: false, Name: 'Comment',
+        NM: PDFHexString.fromText(uid()), T: PDFHexString.fromText(stt.author || ''), StateModel: 'Review', State: PDFString.of(stt.state),
+        Contents: PDFHexString.fromText(`${stt.state} set by ${stt.author || 'reviewer'}`), M: PDFString.fromDate(new Date(stt.date || Date.now())) };
+      page.node.addAnnot(ctx.register(ctx.obj(sd)));
+    }
   }
   if (outline) writeOutline(doc, pages, outline);
   if (encryption) {
@@ -521,4 +749,36 @@ function randomPassword() {
   const a = new Uint8Array(24);
   crypto.getRandomValues(a);
   return Array.from(a, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function roundRectOps(x1, y1, x2, y2, r) {
+  const k = r * K;
+  return `${f(x1 + r)} ${f(y1)} m ${f(x2 - r)} ${f(y1)} l ${f(x2 - r + k)} ${f(y1)} ${f(x2)} ${f(y1 + r - k)} ${f(x2)} ${f(y1 + r)} c ` +
+    `${f(x2)} ${f(y2 - r)} l ${f(x2)} ${f(y2 - r + k)} ${f(x2 - r + k)} ${f(y2)} ${f(x2 - r)} ${f(y2)} c ` +
+    `${f(x1 + r)} ${f(y2)} l ${f(x1 + r - k)} ${f(y2)} ${f(x1)} ${f(y2 - r + k)} ${f(x1)} ${f(y2 - r)} c ` +
+    `${f(x1)} ${f(y1 + r)} l ${f(x1)} ${f(y1 + r - k)} ${f(x1 + r - k)} ${f(y1)} ${f(x1 + r)} ${f(y1)} c h\n`;
+}
+// cloud scallops as cubic curves (each arc bulges outwards by its radius)
+function cloudOps(pts) {
+  const arcs = cloudArcs(pts);
+  if (!arcs.length) return '';
+  let s = `${f(arcs[0].a[0])} ${f(arcs[0].a[1])} m\n`;
+  for (const c of arcs) {
+    const [ax, ay] = c.a, [bx, by] = c.b;
+    const mx = (ax + bx) / 2, my = (ay + by) / 2;
+    const dx = bx - ax, dy = by - ay, len = Math.hypot(dx, dy) || 1;
+    // outward normal (sweep 0 → left of travel in SVG terms = right in PDF terms after the flip)
+    const sgn = c.sweep ? 1 : -1;
+    const nx = (dy / len) * sgn, ny = (-dx / len) * sgn;
+    const h = len * 0.55;
+    s += `${f(ax + nx * h)} ${f(ay + ny * h)} ${f(bx + nx * h)} ${f(by + ny * h)} ${f(bx)} ${f(by)} c\n`;
+    void mx; void my;
+  }
+  return s + 'h\n';
+}
+async function embedDataUrl(doc, url) {
+  const m = /^data:image\/(png|jpe?g);base64,(.*)$/i.exec(url || '');
+  if (!m) throw new Error('Unsupported picture');
+  const bytes = Uint8Array.from(atob(m[2]), (c) => c.charCodeAt(0));
+  return /png/i.test(m[1]) ? doc.embedPng(bytes) : doc.embedJpg(bytes);
 }

@@ -11,7 +11,7 @@ import { Sidebar } from './sidebar.js';
 import { showMenu, hidePopover, popoverKind, showPopover, swatchBtn, showDialog } from './ui.js';
 import { loadSettings, saveSettings, loadViewState, saveViewState } from './settings.js';
 import { ensureWritable } from './handles.js';
-import { helperAvailable, writeWithHelper, fileUrlToPath, saveToDownloads, canDownloadSilently, helperPick, readWithHelper, pathToFileUrl } from './saver.js';
+import { helperAvailable, helperKnown, writeWithHelper, fileUrlToPath, saveToDownloads, canDownloadSilently, helperPick, readWithHelper, pathToFileUrl } from './saver.js';
 import { IS_FIREFOX, BROWSER_NAME, FROM_STORE, HELPER_URL } from './platform.js';
 import { DocText } from './doctext.js';
 import { TextSelection } from './textsel.js';
@@ -22,6 +22,7 @@ import { AIFeatures } from './ai/features.js';
 import { AIPanel } from './ai/panel.js';
 import { detectHeadings, refineWithAI, bookmarkEditor, toTree } from './bookmarks.js';
 import { openMergeDialog } from './merge.js';
+import { initStudio, STUDIO } from './studio/index.js';
 
 const LIB = new URL('../../lib/pdfjs/', import.meta.url).href;
 GlobalWorkerOptions.workerSrc = LIB + 'pdf.worker.min.mjs';
@@ -99,10 +100,17 @@ let tools, search, sidebar, doctext, refPopup, engine, aiPanel;
   // handle for debugging from the DevTools console
   window.fernaPdf = { viewer, store, tools, search, sidebar, state, save, buildPdf, openBytes, openFileObject, setPassword, doctext, refPopup, engine, aiPanel, autoBookmark };
 
+  const studio = STUDIO ? await initStudio({
+    state, viewer, store, container, get tools() { return tools; }, get search() { return search; }, get sidebar() { return sidebar; },
+    get doctext() { return doctext; }, get aiPanel() { return aiPanel; }, get refPopup() { return refPopup; },
+    openBytes, openLocalPath, save, buildPdf, printDoc, passwordDialog, mergeDialog, ocrDialog, openSettings, showShortcuts, autoBookmark,
+    addBookmark, openFind, setTool, togglePalette, undo, redo, setLoading, renderAllAnnotations, updatePageUI, updateUndoUI, updateZoomUI,
+    updateLockUI, showWelcome, pickFile, downloadBytes, docTitle, setHLock
+  }) : null;
   const fileParam = getFileParam();
   if (window.top !== window) { showWelcome('For your safety, Ferna PDF Reader does not open documents inside other web pages.'); return; }
   if (fileParam) openUrl(fileParam);
-  else showWelcome();
+  else if (!(studio && (await studio.openPending()))) showWelcome();
 })();
 
 function getFileParam() {
@@ -218,7 +226,7 @@ async function openBytes(bytes, urlWithHash = '') {
   suggestOcr(pdf);
   $('#pageCount').textContent = '/ ' + pdf.numPages;
   $('#docTitle').textContent = state.fileName;
-  document.title = state.fileName + ' – Ferna PDF Reader';
+  document.title = state.fileName + ' – Ferna PDF Studio';
   setLoading(false);
   updatePageUI();
   updateZoomUI();
@@ -227,7 +235,7 @@ async function openBytes(bytes, urlWithHash = '') {
   let meta = null;
   try { meta = await pdf.getMetadata(); } catch { /* ignore */ }
   const title = meta?.info?.Title;
-  if (title && title.trim().length > 2 && !/^(untitled|microsoft word|document\d*)\b/i.test(title.trim())) document.title = title + ' – Ferna PDF Reader';
+  if (title && title.trim().length > 2 && !/^(untitled|microsoft word|document\d*)\b/i.test(title.trim())) document.title = title + ' – Ferna PDF Studio';
 
   // initial position: #page=N in the URL, otherwise the last position
   const hashPage = /[#&]page=(\d+)/.exec(urlWithHash || '')?.[1];
@@ -239,6 +247,7 @@ async function openBytes(bytes, urlWithHash = '') {
     await viewer._sizesReady;
     viewer.goToPage(vs.page);
   }
+  if (imp.error && !imp.encrypted) toast('Ferna could not read the annotations stored in this PDF, so they are shown but cannot be edited here.', 6000);
   if (state.encrypted) toast('This PDF uses an encryption Ferna cannot rewrite: you can read and annotate it, but not save it.', 5000);
   else if (state.encryption && !state.encryption.ownerOnly) toast('Password-protected PDF — it stays protected with the same password when you save.', 4000);
   container.focus({ preventScroll: true });
@@ -266,23 +275,28 @@ async function openLocalPath(path) {
   }
 }
 
-async function pickFile() {
-  if (!window.showOpenFilePicker && (await helperAvailable())) {
-    try {
-      const path = await helperPick('open');
-      if (path) await openLocalPath(path);
-    } catch (e) { toast('Could not open file: ' + e.message, 5000); }
-    return;
-  }
+// Open a PDF from disk. Every path opens its window synchronously inside the click — browsers block file
+// pickers that open after an await (the cause of "Open a PDF… does nothing" in Firefox and Brave).
+function pickFile() {
+  const input = $('#fileInput');
   if (window.showOpenFilePicker) {
-    try {
-      const [h] = await window.showOpenFilePicker({ types: [{ description: 'PDF documents', accept: { 'application/pdf': ['.pdf'] } }] });
-      const file = await h.getFile();
-      await openFileObject(file, h);
-    } catch (e) { if (e.name !== 'AbortError') toast('Could not open file: ' + e.message); }
+    // Chrome / Edge: a writable handle, so Save can overwrite the file later
+    window.showOpenFilePicker({ types: [{ description: 'PDF documents', accept: { 'application/pdf': ['.pdf'] } }] })
+      .then(async ([h]) => openFileObject(await h.getFile(), h))
+      .catch((e) => {
+        if (e.name === 'AbortError') return;                 // the user cancelled
+        console.warn('showOpenFilePicker failed, using the file input', e);
+        try { input.click(); } catch { toast('Could not open the file picker: ' + e.message, 5000); }
+      });
     return;
   }
-  $('#fileInput').click();
+  if (helperKnown() === true) {
+    // Firefox / Brave with the save helper: its own Open window, so Save can overwrite the file later
+    helperPick('open').then((path) => path && openLocalPath(path))
+      .catch((e) => { toast('Could not open file: ' + e.message, 5000); });
+    return;
+  }
+  input.click();
 }
 $('#fileInput').addEventListener('change', (e) => { const f = e.target.files[0]; if (f) openFileObject(f); e.target.value = ''; });
 
@@ -307,6 +321,7 @@ function wireDrop() {
 
 // ============================================================ saving / printing
 async function buildPdf({ encrypt = true } = {}) {
+  if (window.__studioBeforeBuild) await window.__studioBeforeBuild();
   const rotations = viewer.pages.map((pv) => (pv.userRot ? pv.rotation : null));
   return exportPdf(state.baseBytes, store.all(), rotations, { encryption: encrypt ? state.encryption : null, outline: state.outline });
 }
@@ -343,6 +358,7 @@ async function save(saveAs = false) {
 
   // Save As → picker (needs a fresh user gesture, so it is opened before the PDF is built)
   let pickHandle = null;
+  if (STUDIO && !saveAs && !state.localPath) saveAs = true;
   if (saveAs) {
     if (!window.showSaveFilePicker) { await saveAsWithoutPicker(); return; }
     try {
@@ -559,7 +575,11 @@ function wireViewer() {
 
   container.addEventListener('contextmenu', (e) => {
     const pv = viewer.pageFromEvent(e);
-    if (!pv) return;
+    if (!pv) {
+      // grey area around the pages: the toolbar choices only
+      if (STUDIO && window.__studioMenuItems) { e.preventDefault(); showMenu(window.__studioMenuItems().slice(1), { x: e.clientX, y: e.clientY }, { kind: 'menu' }); }
+      return;
+    }
     if (window.getSelection()?.toString()) return; // keep the native menu for copying text
     e.preventDefault();
     pageMenu(pv.index, { x: e.clientX, y: e.clientY }, pv.clientToPdf(e.clientX, e.clientY));
@@ -601,6 +621,7 @@ function pageMenu(index, at, pdfPoint = null) {
   if (pdfPoint) {
     items.push('-', { icon: 'note', label: 'Add sticky note here', action: () => addNoteAt(index, pdfPoint) });
   }
+  if (STUDIO && window.__studioMenuItems) items.push(...window.__studioMenuItems());
   showMenu(items, at, { kind: 'menu' });
 }
 
@@ -726,6 +747,7 @@ function wireToolbar() {
   $('#btnPassword').onclick = () => passwordDialog();
   $('#btnHLock').onclick = () => setHLock(!state.settings.hLock);
   $('#btnSidebar').onclick = () => sidebar.toggle();
+  helperAvailable().catch(() => {});
   $('#btnOpen').onclick = pickFile;
   $('#welcomeOpen').onclick = pickFile;
   $('#btnSave').onclick = () => save(false);
@@ -943,7 +965,8 @@ function wireKeys() {
     const mod = e.ctrlKey || e.metaKey;
     const k = e.key;
     if (mod) {
-      const lk = k.toLowerCase();
+      // Ctrl shortcuts by physical key, so they also work while a Sinhala (or other) keyboard layout is active
+      const lk = /^Key[A-Z]$/.test(e.code || '') ? e.code.slice(3).toLowerCase() : k.toLowerCase();
       if (lk === 's') { e.preventDefault(); save(e.shiftKey); return; }
       if (lk === 'o') { e.preventDefault(); pickFile(); return; }
       if (lk === 'p') { e.preventDefault(); printDoc(); return; }
@@ -1050,7 +1073,7 @@ async function openSettings() {
   if (![...popZoom.options].some((o) => Math.abs(Number(o.value) - curZ) < 1e-6)) popZoom.prepend(el('option', { value: String(curZ), text: Math.round(curZ * 100) + '% (custom)' }));
   popZoom.value = [...popZoom.options].find((o) => Math.abs(Number(o.value) - curZ) < 1e-6).value;
   let autoOpen = null;
-  if (typeof chrome !== 'undefined' && chrome.storage?.sync) {
+  if (!STUDIO && typeof chrome !== 'undefined' && chrome.storage?.sync) {
     const { autoOpen: ao = true } = await chrome.storage.sync.get('autoOpen');
     autoOpen = el('input', { type: 'checkbox' }); autoOpen.checked = ao;
   }
@@ -1064,13 +1087,14 @@ async function openSettings() {
     row('Default zoom', null, zoomSel),
     row('Remember last page and zoom per document', null, chk('rememberPosition')),
     row('Pre-render upcoming pages', 'While you read, the next pages are drawn in the background so turning pages is instant, even in large PDFs. Uses more memory; turn off on low-memory computers.', chk('prerender')),
+    STUDIO && !window.__studioHost.browser ? row('Reopen my files when Ferna PDF Studio starts', 'The PDFs that were open when you closed the app open again in their tabs (and windows), each at the page where you left it.', chk('restoreSession')) : null,
     row('Show cross-references as popups', 'Figure, table, equation and citation references open a preview card instead of jumping away. Ctrl+click a link to jump.', chk('refPopups')),
     row('Popup size (width × height)', 'Default size of reference, figure and table popups. You can still resize a popup from its edges with the mouse.', popSize),
     row('Popup zoom', 'Default zoom inside the popup. Ctrl + wheel (or a touchpad pinch) over a popup zooms on the fly.', popZoom),
     row('Remember my last popup size and zoom', 'When on, the size and zoom you set with the mouse become the new default. The 📌 button in a popup saves them once.', chk('refPopupRemember')),
     autoOpen ? row(`Open PDFs in ${BROWSER_NAME} with Ferna automatically`, 'Turn off to use the browser’s built-in PDF viewer.', autoOpen) : null,
     row('Author name for annotations', null, author),
-    row('Direct-save helper', FROM_STORE ? 'Lets Save overwrite PDFs opened from your disk without a Save window. Install: download Ferna-PDF-Save-Helper from tgi25.github.io/ferna-software/ferna-pdf-reader \u2192 Install-Save-Helper.bat.' : IS_FIREFOX ? 'Lets Firefox open PDFs from your disk and Save overwrite them without a Save window. Install: download Ferna-PDF-Save-Helper from tgi25.github.io/ferna-software/ferna-pdf-reader \u2192 Install-Save-Helper.bat.' : 'Lets Save overwrite PDFs opened from your disk without a Save window. Install: save-helper \u2192 Install-Save-Helper.bat in the extension folder.', el('b', { text: (await helperAvailable(true)) ? 'Installed \u2713' : 'Not installed', style: 'white-space:nowrap' }))
+    STUDIO ? null : row('Direct-save helper', FROM_STORE ? 'Lets Save overwrite PDFs opened from your disk without a Save window. Install: download Ferna-PDF-Save-Helper from tgi25.github.io/ferna-software/ferna-pdf-reader \u2192 Install-Save-Helper.bat.' : IS_FIREFOX ? 'Lets Firefox open PDFs from your disk and Save overwrite them without a Save window. Install: download Ferna-PDF-Save-Helper from tgi25.github.io/ferna-software/ferna-pdf-reader \u2192 Install-Save-Helper.bat.' : 'Lets Save overwrite PDFs opened from your disk without a Save window. Install: save-helper \u2192 Install-Save-Helper.bat in the extension folder.', el('b', { text: (await helperAvailable(true)) ? 'Installed \u2713' : 'Not installed', style: 'white-space:nowrap' }))
   ]);
   const res = await showDialog('Settings', body, [{ label: 'Cancel' }, { label: 'Save', primary: true, value: 'save' }]);
   if (res !== 'save') return;
@@ -1097,6 +1121,12 @@ function showShortcuts() {
     ['Double / triple click', 'Select word / line (Alt + drag: single characters)'], ['Delete', 'Delete selected annotation'], ['Esc', 'Close popup → stop tool → deselect'], ['F4', 'Sidebar'], ['← / →', 'Previous / next page'],
     ['Right-click a page', 'Page menu (rotate, fit, add note)'], ['Stylus', 'Writes anytime (Xodo mode); eraser end erases']
   ];
+  if (STUDIO) rows.push(
+    ['Ctrl + E', 'Edit text and images'], ['Ctrl + H', 'Find and replace'], ['Ctrl + Shift + E', 'Start / stop reviewing'], ['Ctrl + Alt + M', 'New review comment'],
+    ['Ctrl + Alt + C', 'Reviewing pane'], ['Alt + ↓ / Alt + ↑', 'Next / previous comment'], ['Ctrl + Shift + O', 'Organise pages'], ['Ctrl + D', 'Add bookmark'],
+    ['Ctrl + Alt + D', 'Document properties'], ['Ctrl + Shift + Y', 'Read aloud'], ['Ctrl + T / Ctrl + N', 'New tab / new window'], ['Ctrl + W', 'Close tab'],
+    ['Ctrl + Tab', 'Back and forth: this tab ↔ last tab used'], ['Ctrl + PgDn / PgUp', 'Next / previous tab'], ['Ctrl + Shift + A', 'All open tabs (choose one)'], ['F11', 'Full screen'], ['F1', 'User manual'], ['Ctrl + ,', 'Preferences']
+  );
   const grid = el('div', { class: 'shortcuts' });
   for (const [k, d] of rows) grid.append(el('kbd', { text: k, style: 'justify-self:start' }), el('span', { text: d }));
   showDialog('Keyboard shortcuts', grid);
@@ -1106,7 +1136,7 @@ void ZOOM_STEPS;
 
 
 // ============================================================ v1.3: Auto-Bookmark
-function docTitle() { return (document.title || state.fileName || 'document').replace(/ – Ferna PDF Reader$/, ''); }
+function docTitle() { return (document.title || state.fileName || 'document').replace(/ – Ferna PDF (Reader|Studio)$/, ''); }
 
 async function aiUsable() {
   if (engine.isReady()) return true;
@@ -1290,6 +1320,7 @@ function mergeDialog() {
     askPassword: (retry) => askPassword(retry),
     setLoading,
     onDone: async (bytes, name) => {
+      if (STUDIO) { await window.__studioHost.call('openBytesInNewTab', name, bytes); toast('The merged document opened in a new tab — Save to keep it.', 5000); return; }
       if (store.dirty && !confirm('The merged file includes your unsaved changes, but the original document has not been saved. Open the merged file anyway?')) {
         Promise.resolve().then(() => saveToDownloads(bytes, name)).catch(() => {});
         toast('Merged file saved to Downloads.');

@@ -3,9 +3,9 @@
 // Web pages never get this preload: Ferna swaps a tab's view instead of letting a
 // view move between ferna:// and the web, and the check below is a second guard.
 
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
-const EVENTS = new Set(['refresh', 'assistant', 'state', 'overlay', 'find-open', 'find-close', 'find-result', 'focus-address', 'toast', 'downloads', 'extensions']);
+const EVENTS = new Set(['pdf-command', 'refresh', 'assistant', 'state', 'overlay', 'find-open', 'find-close', 'find-result', 'focus-address', 'toast', 'downloads', 'extensions']);
 
 if (location.protocol === 'ferna:') {
   contextBridge.exposeInMainWorld('ferna', Object.freeze({
@@ -17,5 +17,7 @@ if (location.protocol === 'ferna:') {
       ipcRenderer.on(channel, h);
       return () => ipcRenderer.removeListener(channel, h);
     },
+    // The PDF reader: where a PDF dropped on it lives, so it opens with Save overwriting it.
+    ...(location.host === 'pdf' ? { pathForFile: f => { try { return webUtils.getPathForFile(f); } catch { return ''; } } } : {}),
   }));
 }

@@ -6,6 +6,7 @@ const DEFAULTS = {
   stickyTools: true,          // keep shape/text/note tools active after one use
   defaultZoom: 'width',       // 'width' | 'page' | number
   rememberPosition: true,
+  restoreSession: true,        // Ferna PDF Studio: reopen the files that were open when the app was closed
   hLock: false,               // horizontal scroll lock
   refPopups: true,            // cross-references open a floating preview card
   refPopupW: 600,             // v1.5: default popup width (px)

@@ -1,4 +1,4 @@
-// Ferna Sundaree bridge for the built-in Ferna PDF Reader.
+// Ferna Sundaree bridge for the built-in PDF reader (Ferna PDF Studio 1.3.0's viewer).
 // The viewer code is the extension's own; this file supplies the few chrome.* APIs it
 // uses, implemented over Ferna's IPC gate:
 //   • chrome.storage.sync/local  → encrypted profile store in the browser
@@ -22,7 +22,7 @@
   const runtime = {
     lastError: undefined,
     id: 'ferna-pdf-reader',
-    getManifest: () => ({ name: 'Ferna PDF Reader', version: '1.6.0', manifest_version: 3 }),
+    getManifest: () => ({ name: 'Ferna PDF Studio', version: '1.3.0', manifest_version: 3 }),
     getURL: p => new URL(p, 'ferna://pdf/').href,
     connectNative(host) {
       const onMsg = [];
@@ -79,6 +79,25 @@
   };
 
   window.chrome = { runtime, storage: { sync: area('sync'), local: area('local') }, downloads };
+
+  // Ferna PDF Studio features (editing, review, ribbon, page tools…): the viewer asks its "host"
+  // for files, dialogs, fonts and tabs. Each request is its own checked command in the browser.
+  const HOST = new Set(['barsMenu', 'findFont', 'manualPath', 'openBytesInNewTab', 'openPath', 'openPaths', 'pickFolder', 'pickImage', 'pickPdfs',
+    'popupMenu', 'recent', 'saveFile', 'setUiPrefs', 'shellKey', 'state', 'takePendingBytes', 'toggleAllBars', 'uiPrefs', 'userName', 'writeInFolder']);
+  const commandListeners = [];
+  api.on('pdf-command', m => { if (m && typeof m.cmd === 'string') for (const f of commandListeners) { try { f(m.cmd, m.arg); } catch (e) { console.error(e); } } });
+  const studioHost = Object.freeze({
+    browser: true, // inside Ferna Sundaree: the browser has its own tabs, windows and bars
+    call: (name, ...args) => (HOST.has(name) ? api.cmd(`pdf:${name}`, ...args) : Promise.reject(new Error(`Not available in the browser: ${name}`))),
+    onCommand: f => { if (typeof f === 'function') commandListeners.push(f); },
+  });
+  window.__studioHost = studioHost;
+  window.fernaHost = Object.freeze({ call: studioHost.call, onCommand: studioHost.onCommand, pathForFile: f => (api.pathForFile ? api.pathForFile(f) : '') });
+  // The browser knows the real path of a file, so its own Open dialog is used (Save then overwrites).
+  try { delete window.showOpenFilePicker; } catch { /* ignore */ }
+  window.showOpenFilePicker = undefined;
+  window.showSaveFilePicker = undefined;
+  document.documentElement.classList.add('studio');
 
   // Web and local PDFs are read by the browser (with the tab's cookies); AI provider
   // and model-download requests go straight out, as the viewer expects.

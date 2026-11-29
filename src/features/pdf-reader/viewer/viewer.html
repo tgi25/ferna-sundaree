@@ -3,11 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Ferna PDF Reader</title>
+<title>Ferna PDF Studio</title>
 <link rel="icon" href="../icons/icon32.png">
 <link rel="stylesheet" href="viewer.css">
+<link rel="stylesheet" href="studio.css">
 <script src="../ferna-shim.js"></script>
 <script src="../lib/pdf-lib.min.js"></script>
+<script src="../lib/fontkit/fontkit.umd.min.js"></script>
 <script type="module" src="js/app.js"></script>
 </head>
 <body>
@@ -151,11 +153,11 @@
       <div id="welcome" hidden>
         <div class="welcome-card">
           <img src="../icons/icon128.png" alt="" width="72" height="72">
-          <h1>Ferna PDF Reader</h1>
-          <p>Drop a PDF here, or</p>
-          <button class="btn primary" id="welcomeOpen">Open a PDF…</button>
-          <p class="muted small">Tip: PDFs you open in Chrome are shown here automatically.<br>
-          For local files, enable <b>Allow access to file URLs</b> for this extension in <code>chrome://extensions</code>.</p>
+          <h1>Ferna PDF Studio</h1>
+          <p>Read, annotate, edit and review PDF files.</p>
+          <div class="welcome-actions"><button class="btn primary" id="welcomeOpen">Open a PDF…</button><button class="btn" id="welcomeMerge">Merge PDF files…</button></div>
+          <p class="muted small">or drop a PDF here</p>
+          <div id="recentList" class="recent-list"></div>
         </div>
       </div>
     </div>

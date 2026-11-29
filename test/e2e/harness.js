@@ -46,7 +46,9 @@ async function launch(profileDir, extraEnv = {}) {
   const sandboxed = !!AS_USER || !(process.getuid && process.getuid() === 0);
   const app = await electron.launch({
     executablePath: AS_USER ? path.join(__dirname, 'as-user.sh') : path.join(ROOT, 'node_modules', '.bin', 'electron'),
-    args: sandboxed ? [ROOT] : ['--no-sandbox', ROOT],
+    // FERNA_E2E_OFFLINE=1: the outside network fails at once (a closed proxy port), as on a machine
+    // without internet; the tests' own server on 127.0.0.1 is reached directly.
+    args: [...(sandboxed ? [] : ['--no-sandbox']), ...(process.env.FERNA_E2E_OFFLINE ? ['--proxy-server=http://127.0.0.1:9', '--proxy-bypass-list=<-loopback>;127.0.0.1;localhost'] : []), ROOT],
     env: {
       ...process.env, DISPLAY: display, NODE_OPTIONS: '', FERNA_TEST: '1', FERNA_TEST_NO_SANDBOX: sandboxed ? '' : '1', HOME: AS_USER ? `/home/${AS_USER}` : process.env.HOME,
       FERNA_SUNDAREE_DATA: profileDir, FERNA_NO_RESTORE: extraEnv.restore ? '' : '1', ...extraEnv,

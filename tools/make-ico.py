@@ -10,3 +10,8 @@ shutil.copy(os.path.join(d, 'icon-128.png'), os.path.join(d, '..', 'src', 'pages
 # The small mark shown as the tab icon of Sundaree's own pages
 shutil.copy(os.path.join(d, 'icon-32.png'), os.path.join(d, '..', 'src', 'pages', '_shared', 'mark.png'))
 print('icon.ico written')
+# The Explorer icon for PDF files (tools/make-pdf-icon.js), when its PNGs are there
+if all(os.path.exists(os.path.join(d, f'pdf-file-{s}.png')) for s in sizes):
+    pimgs = [Image.open(os.path.join(d, f'pdf-file-{s}.png')).convert('RGBA') for s in sizes]
+    pimgs[-1].save(os.path.join(d, 'pdf-file.ico'), format='ICO', sizes=[(s, s) for s in sizes], append_images=pimgs[:-1])
+    print('pdf-file.ico written')

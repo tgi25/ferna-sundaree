@@ -139,7 +139,7 @@ function buildStrip(tabs, workspaces, common, currentWs, { allPinned = false, al
   for (const t of ordered) {
     const u = pageUrlOf(t.url);
     const i = bestFolderMatch(common, u);
-    if (i < 0 || commonOut[i].tabId !== null) continue;
+    if (i < 0 || !commonOut[i] || commonOut[i].tabId !== null) continue;
     // A more specific pin (a pinned PDF inside a folder on the common bar) takes the tab instead.
     const cl = (common[i].folder || folderOf(common[i].url)).length;
     if (pinFolders.some(f => f.length > cl && inFolder(f, u))) continue;
