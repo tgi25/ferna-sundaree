@@ -50,7 +50,7 @@ jobs:
       - run: npm test
       - name: End-to-end tests (Xvfb, Chromium sandbox on)
         run: |
-          sudo apt-get update && sudo apt-get install -y xvfb imagemagick
+          sudo apt-get update && sudo apt-get install -y xvfb imagemagick poppler-utils fonts-noto-core  # pdftotext and a Sinhala font for the PDF Studio steps
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           npm run test:e2e
       - uses: actions/upload-artifact@v4
