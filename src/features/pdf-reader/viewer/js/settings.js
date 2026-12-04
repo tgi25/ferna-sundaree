@@ -8,6 +8,7 @@ const DEFAULTS = {
   rememberPosition: true,
   restoreSession: true,        // Ferna PDF Studio: reopen the files that were open when the app was closed
   hLock: false,               // horizontal scroll lock
+  zoomLock: false,            // zoom lock: the zoom level cannot be changed (touch screens, palms)
   refPopups: true,            // cross-references open a floating preview card
   refPopupW: 600,             // v1.5: default popup width (px)
   refPopupH: 360,             // v1.5: default popup height (px)

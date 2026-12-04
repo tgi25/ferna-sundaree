@@ -1412,7 +1412,7 @@ function registerCommands() {
     pdfReader: fs.existsSync(PDF_VIEWER), rejectedIpc: ipc.rejected.length, widevine: ctx.widevine, profile: ctx.profile,
     features: {
       tabs: 'Ferna Tabs 1.16.0 rules, built into the tab strip (workspaces, common bar, pinned sites, list at pointer)',
-      pdf: ctx.hasPdfReader ? 'Ferna PDF Studio 1.3.0 (edit text in place, review, page tools, forms, redaction, Sinhala word selection; pages pre-rendered)' : 'not installed (Chromium viewer)',
+      pdf: ctx.hasPdfReader ? 'Ferna PDF Studio 1.4.0 (edit text in place, review, page tools, forms, redaction, Sinhala word selection, lock zoom; pages pre-rendered)' : 'not installed (Chromium viewer)',
     },
   }));
   // Profiles, installed apps, spell-check languages, workspace logins (0.5).

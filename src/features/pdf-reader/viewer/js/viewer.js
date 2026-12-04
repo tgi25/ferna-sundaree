@@ -402,6 +402,9 @@ export class Viewer extends Emitter {
   }
 
   setZoom(mode, opts = {}) {
+    // Zoom lock: buttons, menus, keys, Ctrl + wheel and pinch all end here. Only the app itself (restoring a
+    // document's saved view) passes force.
+    if (this.zoomLocked && !opts.force) { this.emit('zoomblocked'); return; }
     if (typeof mode === 'number') mode = clamp(mode, 0.1, 10);
     this.zoomMode = mode;
     this.layout(opts);

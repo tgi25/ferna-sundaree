@@ -62,10 +62,13 @@ export async function initStudio(ctx) {
   C('palette', () => need() && ctx.togglePalette());
   C('sidebar', () => $('#btnSidebar')?.click());
   C('ai', () => $('#btnAI')?.click());
-  C('zoomIn', () => $('#btnZoomIn')?.click());
-  C('zoomOut', () => $('#btnZoomOut')?.click());
-  C('fitWidth', () => $('#btnFitWidth')?.click());
-  C('fitPage', () => $('#btnFitPage')?.click());
+  // straight to the viewer, so that a locked zoom says so (its buttons are disabled then)
+  C('zoomIn', () => viewer.zoomBy(1));
+  C('zoomOut', () => viewer.zoomBy(-1));
+  C('fitWidth', () => viewer.setZoom('width'));
+  C('fitPage', () => viewer.setZoom('page'));
+  C('zoomLock', () => ctx.setZoomLock(!viewer.zoomLocked));
+  document.addEventListener('zoomlockchange', () => ctx.ribbon?.sync());
   C('actualSize', () => viewer.setZoom?.(1));
   C('rotateLeft', () => $('#btnRotL')?.click());
   C('rotateRight', () => $('#btnRotR')?.click());
@@ -83,6 +86,7 @@ export async function initStudio(ctx) {
 
   installCopy();
   ctx.ribbon = new Ribbon(ctx);
+  ctx.ribbon.sync();
   (await import('./bars.js')).afterRibbon();
   window.__studioMenuItems = () => barsMod.menuItems();
   wireWelcome(ctx);

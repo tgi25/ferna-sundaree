@@ -41,6 +41,7 @@ function template(win, tab, h) {
     ] },
     { label: '&View', submenu: [
       c('Zoom &in', 'zoomIn', 'Ctrl+='), c('Zoom &out', 'zoomOut', 'Ctrl+-'), c('&Actual size', 'actualSize'), c('Fit &width', 'fitWidth', 'Ctrl+0'), c('Fit &page', 'fitPage', 'P'),
+      c('&Lock zoom', 'zoomLock', 'Ctrl+Alt+Z'),
       { type: 'separator' },
       c('Rotate page &right', 'rotateRight', 'R'), c('Rotate page &left', 'rotateLeft', 'Shift+R'),
       { type: 'separator' },

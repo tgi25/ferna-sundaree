@@ -22,7 +22,7 @@
   const runtime = {
     lastError: undefined,
     id: 'ferna-pdf-reader',
-    getManifest: () => ({ name: 'Ferna PDF Studio', version: '1.3.0', manifest_version: 3 }),
+    getManifest: () => ({ name: 'Ferna PDF Studio', version: '1.4.0', manifest_version: 3 }),
     getURL: p => new URL(p, 'ferna://pdf/').href,
     connectNative(host) {
       const onMsg = [];

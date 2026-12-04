@@ -95,6 +95,7 @@ let tools, search, sidebar, doctext, refPopup, engine, aiPanel;
   wirePinch();
   updateStylusBtn();
   setHLock(state.settings.hLock, false);
+  setZoomLock(state.settings.zoomLock, false);
   updateLockUI();
 
   // handle for debugging from the DevTools console
@@ -105,7 +106,7 @@ let tools, search, sidebar, doctext, refPopup, engine, aiPanel;
     get doctext() { return doctext; }, get aiPanel() { return aiPanel; }, get refPopup() { return refPopup; },
     openBytes, openLocalPath, save, buildPdf, printDoc, passwordDialog, mergeDialog, ocrDialog, openSettings, showShortcuts, autoBookmark,
     addBookmark, openFind, setTool, togglePalette, undo, redo, setLoading, renderAllAnnotations, updatePageUI, updateUndoUI, updateZoomUI,
-    updateLockUI, showWelcome, pickFile, downloadBytes, docTitle, setHLock
+    updateLockUI, showWelcome, pickFile, downloadBytes, docTitle, setHLock, setZoomLock
   }) : null;
   const fileParam = getFileParam();
   if (window.top !== window) { showWelcome('For your safety, Ferna PDF Reader does not open documents inside other web pages.'); return; }
@@ -241,7 +242,7 @@ async function openBytes(bytes, urlWithHash = '') {
   const hashPage = /[#&]page=(\d+)/.exec(urlWithHash || '')?.[1];
   const vs = state.settings.rememberPosition ? await loadViewState(state.viewKey) : null;
   const zoom = vs?.zoom ?? state.settings.defaultZoom;
-  if (zoom !== viewer.zoomMode) viewer.setZoom(zoom, { keepAnchor: false });
+  if (zoom !== viewer.zoomMode) viewer.setZoom(zoom, { keepAnchor: false, force: true });
   if (hashPage) viewer.goToPage(Number(hashPage));
   else if (vs?.page > 1 && vs.page <= pdf.numPages) {
     await viewer._sizesReady;
@@ -617,7 +618,8 @@ function pageMenu(index, at, pdfPoint = null) {
     { icon: 'rotl', label: 'Rotate all pages left', action: () => viewer.rotateAll(-90) },
     '-',
     { icon: 'fitw', label: 'Fit width', kb: 'W', action: () => viewer.setZoom('width') },
-    { icon: 'fitp', label: 'Fit page', kb: 'P', action: () => viewer.setZoom('page') });
+    { icon: 'fitp', label: 'Fit page', kb: 'P', action: () => viewer.setZoom('page') },
+    { icon: viewer.zoomLocked ? 'zoomunlock' : 'zoomlock', label: viewer.zoomLocked ? 'Unlock zoom' : 'Lock zoom', kb: 'Ctrl+Alt+Z', action: () => setZoomLock(!viewer.zoomLocked) });
   if (pdfPoint) {
     items.push('-', { icon: 'note', label: 'Add sticky note here', action: () => addNoteAt(index, pdfPoint) });
   }
@@ -658,6 +660,34 @@ function updateStylusBtn() {
   $('#btnStylus').title = state.settings.stylusDraws
     ? 'Stylus always draws (Xodo mode) — ON. Click to turn off.'
     : 'Stylus always draws (Xodo mode) — OFF. Click to turn on.';
+}
+
+// ---------------------------------------------------------------- zoom lock
+// Keeps the zoom level as it is: pinch (touch screen and touchpad), Ctrl + wheel, the zoom buttons, the zoom
+// box and the zoom keys do nothing while it is on. Scrolling, two-finger panning and page turning still work.
+let zoomBlockedTip = 0;
+function setZoomLock(on, persist = true) {
+  on = !!on;
+  state.settings.zoomLock = on;
+  viewer.zoomLocked = on;
+  document.body.classList.toggle('zoom-locked', on);
+  const b = $('#btnZoomLock');
+  if (b) {
+    b.classList.toggle('on', on);
+    b.title = on ? 'Zoom is locked — pinch, Ctrl + wheel and the zoom keys do nothing (Ctrl+Alt+Z). Click to unlock.' : 'Lock the zoom level (Ctrl+Alt+Z)';
+    b.querySelector('use')?.setAttribute('href', on ? '#i-zoomlock' : '#i-zoomunlock');
+  }
+  for (const id of ['btnZoomIn', 'btnZoomOut', 'btnZoomMenu', 'btnFitWidth', 'btnFitPage']) { const x = $('#' + id); if (x) x.disabled = on; }
+  const zi = $('#zoomInput'); if (zi) { zi.readOnly = on; zi.title = on ? 'Zoom is locked' : 'Type a percentage and press Enter'; }
+  if (persist) { saveSettings(state.settings, ['zoomLock']); toast(on ? 'Zoom locked at ' + Math.round(viewer.currentZoom * 100) + '%' : 'Zoom unlocked', 1600); }
+  if (!viewer._zoomLockWired) {
+    viewer._zoomLockWired = true;
+    viewer.on('zoomblocked', () => {
+      const now = Date.now();
+      if (now - zoomBlockedTip > 4000) { zoomBlockedTip = now; toast('Zoom is locked — press Ctrl+Alt+Z or click the lock to unlock', 2200); }
+    });
+  }
+  document.dispatchEvent(new CustomEvent('zoomlockchange', { detail: on }));
 }
 
 // ---------------------------------------------------------------- horizontal lock
@@ -746,6 +776,7 @@ function wireToolbar() {
   $('#btnSaveAs').onclick = () => save(true);
   $('#btnPassword').onclick = () => passwordDialog();
   $('#btnHLock').onclick = () => setHLock(!state.settings.hLock);
+  $('#btnZoomLock').onclick = () => setZoomLock(!state.settings.zoomLock);
   $('#btnSidebar').onclick = () => sidebar.toggle();
   helperAvailable().catch(() => {});
   $('#btnOpen').onclick = pickFile;
@@ -973,6 +1004,7 @@ function wireKeys() {
       if (lk === 'f') { e.preventDefault(); openFind(); return; }
       if (lk === 'd' && !e.shiftKey && state.doc) { e.preventDefault(); addBookmark(); return; }
       if (isTyping(e)) return;
+      if (lk === 'z' && e.altKey && !e.shiftKey) { e.preventDefault(); setZoomLock(!state.settings.zoomLock); return; }
       if (lk === 'z' && !e.shiftKey) { e.preventDefault(); undo(); return; }
       if (lk === 'y' || (lk === 'z' && e.shiftKey)) { e.preventDefault(); redo(); return; }
       if (k === '=' || k === '+') { e.preventDefault(); viewer.zoomBy(1); return; }
@@ -1034,6 +1066,7 @@ function wirePinch() {
     if (!state.settings.hLock) container.scrollLeft -= cx - pinch.lx;
     container.scrollTop -= cy - pinch.ly;
     pinch.lx = cx; pinch.ly = cy;
+    if (viewer.zoomLocked) return;                  // zoom lock: two fingers only move the page
     pinch.k = clamp(dist(e.touches) / pinch.d0, 0.2, 6);
     viewer.viewerDiv.style.transform = Math.abs(pinch.k - 1) > 0.03 ? `scale(${pinch.k})` : '';
   }, { passive: false });
@@ -1117,7 +1150,7 @@ function showShortcuts() {
     ['Ctrl + S', 'Save (overwrite this file)'], ['Ctrl + Shift + S', 'Save As (new name or location)'], ['Ctrl + O', 'Open'], ['Ctrl + P', 'Print with annotations'], ['Ctrl + F', 'Find'], ['I', 'AI assistant panel'], ['Alt + ←', 'Back after following a link'],
     ['Ctrl + Z / Ctrl + Y', 'Undo / Redo'], ['Ctrl + wheel, Ctrl + + / −', 'Zoom'], ['Ctrl + 0 / W', 'Fit width'], ['P', 'Fit page'], ['Ctrl + 1', '100 %'],
     ['R / Shift + R', 'Rotate current page right / left'], ['A', 'Show / hide annotation tools'], ['V / H', 'Select / Hand'],
-    ['1 2 3 4', 'Highlight, Underline, Strike-out, Squiggly'], ['5 / 6 / 7', 'Pen / Marker / Area highlight'], ['L', 'Horizontal lock on/off'], ['E', 'Eraser'], ['T / N', 'Text box / Sticky note'],
+    ['1 2 3 4', 'Highlight, Underline, Strike-out, Squiggly'], ['5 / 6 / 7', 'Pen / Marker / Area highlight'], ['L', 'Horizontal lock on/off'], ['Ctrl + Alt + Z', 'Zoom lock on/off'], ['E', 'Eraser'], ['T / N', 'Text box / Sticky note'],
     ['Double / triple click', 'Select word / line (Alt + drag: single characters)'], ['Delete', 'Delete selected annotation'], ['Esc', 'Close popup → stop tool → deselect'], ['F4', 'Sidebar'], ['← / →', 'Previous / next page'],
     ['Right-click a page', 'Page menu (rotate, fit, add note)'], ['Stylus', 'Writes anytime (Xodo mode); eraser end erases']
   ];

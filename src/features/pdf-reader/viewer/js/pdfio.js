@@ -120,16 +120,49 @@ const ALL_PERMISSIONS = { printing: 'highResolution', modifying: true, copying: 
 
 const isEncryptedError = (e) => /encrypt/i.test(String(e?.message || e)) || e?.constructor?.name === 'EncryptedPDFError';
 
+// After decrypting, pdf-lib keeps the file's old cross-reference stream (copied byte for byte, still naming
+// /Encrypt), its object streams and the encryption dictionary; written out again, the "decrypted" copy would
+// still look encrypted and could not be loaded for saving. Remove them.
+function dropEncryptionLeftovers(doc) {
+  const { PDFName, PDFDict, PDFRef } = L();
+  const ctx = doc.context;
+  const N = (s) => PDFName.of(s);
+  const gone = [];
+  // the document properties (/Info) may be named only in the cross-reference stream: keep them
+  const keepInfo = (ref) => { if (!ctx.trailerInfo.Info && ref instanceof PDFRef && ctx.lookup(ref) instanceof PDFDict) ctx.trailerInfo.Info = ref; };
+  for (const [ref, obj] of ctx.enumerateIndirectObjects()) {
+    const dict = obj instanceof PDFDict ? obj : obj && obj.dict instanceof PDFDict ? obj.dict : null;
+    const type = dict && dict.get(N('Type'))?.toString();
+    if (type === '/XRef' || type === '/ObjStm') { if (type === '/XRef') keepInfo(dict.get(N('Info'))); gone.push(ref); continue; }
+    if (dict && dict.get(N('Filter'))?.toString() === '/Standard' && dict.has(N('O')) && dict.has(N('U'))) { gone.push(ref); continue; }
+    if (!dict && obj && obj.data instanceof Uint8Array) {               // an object pdf-lib could not parse
+      const head = String.fromCharCode.apply(null, obj.data.subarray(0, 600));
+      if (/\/Type\s*\/(XRef|ObjStm)\b/.test(head) || /\/Filter\s*\/Standard\b/.test(head)) {
+        const m = /\/Info\s+(\d+)\s+(\d+)\s+R/.exec(head);
+        if (m) keepInfo(PDFRef.of(+m[1], +m[2]));
+        gone.push(ref);
+      }
+    }
+  }
+  for (const r of gone) ctx.delete(r);
+  delete ctx.trailerInfo.Encrypt;
+  let max = 0;
+  for (const [ref] of ctx.enumerateIndirectObjects()) max = Math.max(max, ref.objectNumber);
+  ctx.largestObjectNumber = max;
+}
+
 // Returns {bytes (decrypted, imported annotations stripped), annotations, stripped, encryption, encrypted?, cancelled?}
 // askPassword(retry:boolean) → Promise<string|null>
 export async function importAnnotations(bytes, askPassword) {
   const { PDFDocument, PDFName, PDFDict, PDFRef } = L();
   let doc;
   let encryption = null;
+  let wasEncrypted = false;
   try {
     doc = await PDFDocument.load(bytes, { updateMetadata: false, throwOnInvalidObject: false });
   } catch (e) {
     if (!isEncryptedError(e)) return { bytes, annotations: [], stripped: false, error: e };
+    wasEncrypted = true;
     // Password-protected or permission-restricted: try the empty password first, then ask.
     const info = await readEncryptInfo(bytes);
     let pw = '';
@@ -143,6 +176,7 @@ export async function importAnnotations(bytes, askPassword) {
         if (pw == null) return { bytes, annotations: [], cancelled: true, encrypted: true };
       }
     }
+    dropEncryptionLeftovers(doc);
     const perms = restrictive(permissionsFromP(info.P));
     encryption = pw === '' && !perms ? null : {
       userPassword: pw,
@@ -232,7 +266,9 @@ export async function importAnnotations(bytes, askPassword) {
     }
   }
   for (const a of annotations) { delete a._irt; delete a._rt; }
-  if (!removed && !encryption) return { bytes, annotations: [], stripped: false, encryption };
+  // (an encrypted file is always rewritten, also one without an open password or restrictions: the writer
+  //  cannot load encrypted bytes)
+  if (!removed && !encryption && !wasEncrypted) return { bytes, annotations: [], stripped: false, encryption };
   // Encrypted input is always re-saved decrypted (in memory only) so the viewer and the writer can use it.
   const out = await doc.save({ useObjectStreams: false, addDefaultPage: false, updateFieldAppearances: false });
   return { bytes: out, annotations, stripped: removed > 0, encryption };
@@ -697,8 +733,38 @@ export async function exportPdf(baseBytes, annotations, rotations, { encryption 
       permissions: encryption.permissions || ALL_PERMISSIONS,
       algorithm: encryption.algorithm || 'AES-256'
     });
+    encryptStrings(doc);
   }
   return doc.save({ useObjectStreams: false });
+}
+
+// pdf-lib encrypts only the streams of a document it protects; strings (comment text, authors, dates,
+// bookmark titles, document properties, form values) would be written as plain text, which every reader
+// then "decrypts" into garbage. Encrypt them here with the same per-object keys.
+function encryptStrings(doc) {
+  const { PDFName, PDFString, PDFHexString, PDFDict, PDFArray } = L();
+  const ctx = doc.context;
+  const sec = ctx.security;
+  if (!sec) return;
+  const encRef = ctx.trailerInfo.Encrypt;
+  const SIG = PDFName.of('Sig'), TYPE = PDFName.of('Type'), CONTENTS = PDFName.of('Contents');
+  const hex = (b) => { let h = ''; for (const x of b) h += (x < 16 ? '0' : '') + x.toString(16); return h; };
+  for (const [ref, obj] of ctx.enumerateIndirectObjects()) {
+    if (ref === encRef || (encRef && ref.objectNumber === encRef.objectNumber)) continue;
+    const enc = sec.getEncryptFn(ref.objectNumber, ref.generationNumber);
+    const fix = (v, parent) => {
+      if (v instanceof PDFString || v instanceof PDFHexString) return PDFHexString.of(hex(enc(v.asBytes())));
+      if (v instanceof PDFArray) { for (let i = 0; i < v.size(); i++) { const x = fix(v.get(i)); if (x) v.set(i, x); } return null; }
+      if (v instanceof PDFDict) {
+        const sig = v.get(TYPE) === SIG;                          // a signature's /Contents is never encrypted
+        for (const [k, x] of v.entries()) { if (sig && k === CONTENTS) continue; const y = fix(x); if (y) v.set(k, y); }
+      }
+      return null;
+    };
+    if (obj instanceof PDFDict || obj instanceof PDFArray) fix(obj);
+    else if (obj && obj.dict instanceof PDFDict) fix(obj.dict);
+    else if (obj instanceof PDFString || obj instanceof PDFHexString) ctx.assign(ref, PDFHexString.of(hex(enc(obj.asBytes()))));
+  }
 }
 
 // Replace the document outline (bookmarks) with a flat list [{title, page, y, level}].

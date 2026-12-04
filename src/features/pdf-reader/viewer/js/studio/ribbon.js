@@ -66,6 +66,7 @@ const I = {
   sign: '<path d="M3 17c3-6 5-9 6-8s-2 7 0 7 3-5 5-5-1 5 1 5 3-2 4-3"/><path d="M3 21h18"/>',
   date: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>',
   lock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
+  zoomlock: '<circle cx="9.5" cy="9.5" r="6"/><path d="M14 14l2.2 2.2"/><rect x="14.5" y="16" width="8" height="6.3" rx="1.3" fill="currentColor"/><path d="M16.3 16v-1.4a2.2 2.2 0 0 1 4.4 0V16"/>',
   ai: '<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/>',
   export: '<path d="M12 3v12M7 8l5-5 5 5"/><path d="M5 15v5h14v-5"/>',
   clean: '<path d="M4 20l7-7M13 11l5-5 2 2-5 5zM6 14l4 4"/>'
@@ -74,7 +75,7 @@ const I = {
 const TABS = [
   ['Home', [
     ['open', 'Open', 'open'], ['save', 'Save', 'save'], ['print', 'Print', 'print'], '|',
-    ['tool:select', 'Select', 'cursor'], ['tool:hand', 'Hand', 'hand'], ['find', 'Find', 'find'], ['replace', 'Replace', 'replace'], '|',
+    ['tool:select', 'Select', 'cursor'], ['tool:hand', 'Hand', 'hand'], ['zoomLock', 'Lock zoom', 'zoomlock', 'toggle'], ['find', 'Find', 'find'], ['replace', 'Replace', 'replace'], '|',
     ['merge', 'Merge', 'merge'], ['ocr', 'OCR', 'scan'], ['autoBookmark', 'Bookmarks', 'bmark'], ['ai', 'AI', 'ai'], ['readAloud', 'Read aloud', 'speak'], ['properties', 'Properties', 'props']
   ]],
   ['Comment', [
@@ -194,5 +195,6 @@ export class Ribbon {
     this.setToggle('reviewMode', document.body.classList.contains('review-mode'));
     this.setToggle('organise', document.body.classList.contains('organise-mode'));
     this.setToggle('forms', document.body.classList.contains('forms-mode'));
+    this.setToggle('zoomLock', document.body.classList.contains('zoom-locked'));
   }
 }
